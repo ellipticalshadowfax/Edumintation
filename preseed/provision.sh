@@ -28,13 +28,19 @@ PAYLOAD_MNT="$TARGET/opt/mint-autoinstall"
 LOCAL_LIST="$TARGET/etc/apt/sources.list.d/mint-autoinstall-local.list"
 SRC_BACKUP="$TARGET/etc/apt/mint-autoinstall-sources-backup"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-PKGS=(inkscape libreoffice libreoffice-gtk3 libreoffice-gnome gimp network-manager-openvpn network-manager-openvpn-gnome klavaro mc dict dict-gcide dictd goldendict-ng goldendict-wordnet recoll)
+PKGS=(inkscape libreoffice libreoffice-gtk3 libreoffice-gnome gimp network-manager-openvpn network-manager-openvpn-gnome klavaro mc dict dict-gcide dictd goldendict-ng goldendict-wordnet recoll quota timekpr-next gcompris-qt tuxmath qalculate-gtk gnuplot stellarium krita kalzium step solfege kbruch dia libqt6core6t64 libqt6gui6t64 libqt6widgets6t64 libqt6network6t64 libqt6dbus6t64 libqt6xml6t64 libqt6printsupport6t64 libqt6opengl6t64 libqt6openglwidgets6t64 libqt6svg6 libqt6positioning6 libqt6positioning6-plugins qt6-qpa-plugins qt6-image-formats-plugins geoclue-2.0)
 
 LOG="/tmp/mint-autoinstall-fallback.log"
 DATA_MOUNTED_BY_US=0
 TMP_DIR=""
 FAIL_REASON=""
 TARGET_USER=""
+RESTRICTED_USER=""
+RESTRICTED_UID=""
+RESTRICTED_GID=""
+
+SECOND_USER_FILE="/run/mint-autoinstall/second-user"
+RESERVED_FOR_ADMIN_KB=1048576
 
 log() {
     printf '%s [provision] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null || true
@@ -371,6 +377,840 @@ enable_dictd_service() {
 
     fail "dictd systemd unit not found; cannot enable dictd"
     return 1
+}
+
+enable_timekpr_service() {
+    local unit=""
+    if [ ! -x "$TARGET/usr/bin/systemctl" ] && [ ! -x "$TARGET/bin/systemctl" ]; then
+        fail "systemctl not found in target; cannot enable timekprd"
+        return 1
+    fi
+
+    if run_cmd chroot "$TARGET" systemctl enable timekprd; then
+        :
+    else
+        log "WARNING: systemctl enable timekprd failed in chroot; falling back to a wants symlink"
+    fi
+
+    if [ -L "$TARGET/etc/systemd/system/multi-user.target.wants/timekprd.service" ] || [ -e "$TARGET/etc/systemd/system/multi-user.target.wants/timekprd.service" ]; then
+        log "timekprd service enabled (multi-user.target.wants)"
+        return 0
+    fi
+
+    for unit in /etc/systemd/system/timekprd.service /lib/systemd/system/timekprd.service /usr/lib/systemd/system/timekprd.service; do
+        if [ -e "$TARGET$unit" ]; then
+            mkdir -p "$TARGET/etc/systemd/system/multi-user.target.wants" || return 1
+            ln -sfn "$unit" "$TARGET/etc/systemd/system/multi-user.target.wants/timekprd.service" || { fail "Could not create timekprd enable symlink"; return 1; }
+            log "timekprd service enabled via symlink -> $unit"
+            return 0
+        fi
+    done
+
+    fail "timekprd systemd unit not found; cannot enable timekprd (is timekpr-next installed?)"
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Second (restricted) user, admin home hardening, shared folder
+# ---------------------------------------------------------------------------
+read_second_user() {
+    local line1="" line2=""
+
+    if [ ! -r "$SECOND_USER_FILE" ]; then
+        fail "Second-user credentials file $SECOND_USER_FILE is missing or unreadable (preinstall must collect the restricted account)"
+        return 1
+    fi
+    {
+        IFS= read -r line1 || true
+        IFS= read -r line2 || true
+    } < "$SECOND_USER_FILE"
+
+    if [ -z "$line1" ]; then
+        fail "Second-user credentials file $SECOND_USER_FILE has an empty username"
+        return 1
+    fi
+    if [ -z "$line2" ]; then
+        fail "Second-user credentials file $SECOND_USER_FILE has an empty password"
+        return 1
+    fi
+
+    if [ "${#line1}" -lt 1 ] || [ "${#line1}" -gt 32 ] || ! [[ "$line1" =~ ^[a-z][-a-z0-9_]*$ ]]; then
+        fail "Restricted username '$line1' is invalid (lowercase letters, digits, hyphens, underscores; must start with a letter; max 32 chars)"
+        return 1
+    fi
+    case "$line1" in
+        root|daemon|bin|sys|sync|games|man|lp|mail|news|uucp|proxy|www-data|backup|list|irc|gnats|nobody|systemd-network|systemd-timesync|systemd-resolve|systemd-coredump|messagebus|sshd|_apt)
+            fail "Restricted username '$line1' is a reserved system name"
+            return 1
+            ;;
+    esac
+    if [ "$line1" = "$TARGET_USER" ]; then
+        fail "Restricted username '$line1' must differ from the admin username"
+        return 1
+    fi
+    if [ "$line1" = "root" ]; then
+        fail "Restricted username must not be root"
+        return 1
+    fi
+
+    RESTRICTED_USER="$line1"
+    RESTRICTED_SECRET="$line2"
+    log "Read restricted account '$RESTRICTED_USER' from $SECOND_USER_FILE"
+    return 0
+}
+
+create_restricted_user() {
+    local home="" uid="" gid="" groups="" g="" for_bad="sudo adm lpadmin sambashare dialout cdrom"
+
+    if [ -z "${RESTRICTED_USER:-}" ] || [ -z "${RESTRICTED_SECRET:-}" ]; then
+        fail "Restricted account credentials not loaded"
+        return 1
+    fi
+
+    run_cmd chroot "$TARGET" groupadd -f shared || { fail "Could not create/verify shared group in target"; return 1; }
+
+    if chroot "$TARGET" id -u "$RESTRICTED_USER" >/dev/null 2>&1; then
+        log "Restricted account $RESTRICTED_USER already exists; re-applying groups/password (idempotent retry)"
+        run_cmd chroot "$TARGET" usermod -g users -a -G shared,audio,video,plugdev "$RESTRICTED_USER" \
+            || { fail "Could not update groups for existing restricted user $RESTRICTED_USER"; return 1; }
+    else
+        run_cmd chroot "$TARGET" useradd -m -s /bin/bash -g users -G shared,audio,video,plugdev "$RESTRICTED_USER" \
+            || { fail "Could not create restricted user $RESTRICTED_USER"; return 1; }
+    fi
+
+    if ! printf '%s:%s\n' "$RESTRICTED_USER" "$RESTRICTED_SECRET" | chroot "$TARGET" chpasswd >>"$LOG" 2>&1; then
+        fail "Could not set password for restricted user $RESTRICTED_USER"
+        return 1
+    fi
+
+    uid="$(chroot "$TARGET" id -u "$RESTRICTED_USER" 2>/dev/null || true)"
+    gid="$(chroot "$TARGET" id -g "$RESTRICTED_USER" 2>/dev/null || true)"
+    if [ -z "$uid" ] || [ -z "$gid" ]; then
+        fail "Could not resolve uid/gid for restricted user $RESTRICTED_USER"
+        return 1
+    fi
+    if [ "$uid" = "1000" ] || [ "$RESTRICTED_USER" = "root" ] || [ "$uid" = "0" ]; then
+        fail "Restricted user '$RESTRICTED_USER' must not be uid 1000 or root (got uid $uid)"
+        return 1
+    fi
+    RESTRICTED_UID="$uid"
+    RESTRICTED_GID="$gid"
+
+    groups="$(chroot "$TARGET" id -nG "$RESTRICTED_USER" 2>/dev/null || true)"
+    for g in $for_bad; do
+        if printf ' %s ' "$groups" | grep -q " $g "; then
+            log "Removing forbidden supplementary group $g from $RESTRICTED_USER"
+            run_cmd chroot "$TARGET" gpasswd -d "$RESTRICTED_USER" "$g" || true
+        fi
+    done
+    groups="$(chroot "$TARGET" id -nG "$RESTRICTED_USER" 2>/dev/null || true)"
+    if printf ' %s ' "$groups" | grep -Eq ' (sudo|adm|lpadmin|sambashare|dialout|cdrom) '; then
+        fail "Restricted user $RESTRICTED_USER is still in a forbidden group: $groups"
+        return 1
+    fi
+
+    home="$TARGET/home/$RESTRICTED_USER"
+    mkdir -p "$home" || { fail "Could not create $home"; return 1; }
+    run_cmd chown -R "$uid:$gid" "$home" || { fail "Could not chown $home to $uid:$gid"; return 1; }
+    chmod 0700 "$home" || { fail "Could not chmod 0700 $home"; return 1; }
+
+    log "Restricted account ready: $RESTRICTED_USER (uid=$uid gid=$gid groups=$groups, home mode 0700)"
+    return 0
+}
+
+setup_shared_dir() {
+    local srv="$TARGET/srv/shared"
+    local shared_gid="" home_admin="$TARGET/home/$TARGET_USER"
+    local home_res="$TARGET/home/$RESTRICTED_USER"
+    local bm_dir bm_file
+
+    shared_gid="$(chroot "$TARGET" getent group shared 2>/dev/null | awk -F: '{print $3}')"
+    if [ -z "$shared_gid" ]; then
+        fail "Group 'shared' not found in target"
+        return 1
+    fi
+
+    if [ -L "$srv" ] || { [ -e "$srv" ] && [ ! -d "$srv" ]; }; then
+        rm -f "$srv" || { fail "Could not remove non-directory $srv"; return 1; }
+    fi
+    mkdir -p "$srv" || { fail "Could not create $srv"; return 1; }
+
+    if [ -d "$DATA_MNT/shared" ]; then
+        log "Copying $DATA_MNT/shared/ into /srv/shared"
+        run_cmd cp -a "$DATA_MNT/shared/." "$srv/" || { fail "Could not copy shared/ payload into /srv/shared"; return 1; }
+    else
+        log "MINT_DATA/shared/ not present; /srv/shared will be an empty shared folder"
+    fi
+
+    run_cmd chown -R "1000:$shared_gid" "$srv" || { fail "Could not chown /srv/shared to 1000:shared"; return 1; }
+    find "$srv" -type d -exec chmod 0750 {} + || { fail "Could not chmod directories in /srv/shared"; return 1; }
+    find "$srv" -type f -exec chmod 0640 {} + || { fail "Could not chmod files in /srv/shared"; return 1; }
+    # Re-apply executable bit for likely executable scripts/desktop files (FAT32
+    # source modes are not meaningful, so decide by suffix).
+    find "$srv" -type f \( -name '*.sh' -o -name '*.py' -o -name '*.desktop' \) -exec chmod 0750 {} + \
+        || { fail "Could not set executable bits in /srv/shared"; return 1; }
+
+    ln -sfn /srv/shared "$home_admin/Shared" || { fail "Could not create admin Shared symlink"; return 1; }
+    run_cmd chown -h 1000:1000 "$home_admin/Shared" || true
+    ln -sfn /srv/shared "$home_res/Shared" || { fail "Could not create restricted Shared symlink"; return 1; }
+    run_cmd chown -h "$RESTRICTED_UID:$RESTRICTED_GID" "$home_res/Shared" || true
+
+    bm_dir="$home_res/.config/gtk-3.0"
+    bm_file="$bm_dir/bookmarks"
+    mkdir -p "$bm_dir" || { fail "Could not create $bm_dir"; return 1; }
+    touch "$bm_file" || { fail "Could not create Nemo bookmarks file"; return 1; }
+    if ! grep -qxF 'file:///srv/shared Shared' "$bm_file" 2>/dev/null; then
+        printf 'file:///srv/shared Shared\n' >> "$bm_file" || { fail "Could not write Nemo bookmarks file"; return 1; }
+    fi
+    run_cmd chown -R "$RESTRICTED_UID:$RESTRICTED_GID" "$home_res/.config" || true
+
+    if [ "$(stat -c '%u:%g %a' "$srv" 2>/dev/null)" != "1000:$shared_gid 750" ]; then
+        fail "/srv/shared ownership/mode is not 1000:shared 750 (got: $(stat -c '%u:%g %a' "$srv" 2>/dev/null))"
+        return 1
+    fi
+    log "Shared folder ready: /srv/shared (1000:shared 0750), Shared symlinks in both homes, Nemo bookmark for $RESTRICTED_USER"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# ext4 user quota + mint-user-limit tool
+# ---------------------------------------------------------------------------
+setup_user_quota() {
+    local fstab="$TARGET/etc/fstab"
+    local tmp="" avail_kb="" limit_kb="" inode_limit="" limit_gb="" hard=""
+
+    if [ -z "${RESTRICTED_USER:-}" ] || [ -z "${RESTRICTED_UID:-}" ]; then
+        fail "Restricted user not created before quota setup"
+        return 1
+    fi
+    if [ ! -f "$fstab" ]; then
+        fail "$fstab not found; cannot configure usrquota"
+        return 1
+    fi
+    if ! awk '/^[[:space:]]*[^#[:space:]]/ && $2 == "/" { found=1 } END { exit found ? 0 : 1 }' "$fstab"; then
+        fail "No / entry found in $fstab"
+        return 1
+    fi
+
+    if awk '/^[[:space:]]*[^#[:space:]]/ && $2 == "/" { n=split($4,a,","); for(i=1;i<=n;i++) if(a[i]=="usrquota") found=1 } END { exit found ? 0 : 1 }' "$fstab"; then
+        log "usrquota already present on / in $fstab"
+    else
+        tmp="$(mktemp "${fstab}.XXXXXX")" || { fail "mktemp failed for fstab edit"; return 1; }
+        awk 'BEGIN { OFS=" " }
+             /^[[:space:]]*#/ || NF < 4 { print; next }
+             $2 == "/" {
+                 n=split($4,a,",")
+                 has=0
+                 for (i=1;i<=n;i++) if (a[i]=="usrquota") has=1
+                 if (!has) $4 = $4 ",usrquota"
+                 print; next
+             }
+             { print }' "$fstab" > "$tmp" || { rm -f "$tmp"; fail "Failed to rewrite $fstab for usrquota"; return 1; }
+        mv -f "$tmp" "$fstab" || { rm -f "$tmp"; fail "Failed to replace $fstab"; return 1; }
+        log "Added usrquota to / in $fstab"
+    fi
+    if ! awk '/^[[:space:]]*[^#[:space:]]/ && $2 == "/" { if ($4 ~ /(^|,)usrquota(,|$)/) found=1 } END { exit found ? 0 : 1 }' "$fstab"; then
+        fail "usrquota was not applied to the / entry in $fstab"
+        return 1
+    fi
+
+    # NOTE: the exact quota-enable sequence on a live-mounted /target must be
+    # validated in the QEMU VM. We remount the live /target with usrquota, then
+    # run quotacheck/quotaon/setquota inside the target chroot (quota-tools
+    # binaries come from the 'quota' package installed by apt_local_stage).
+    if ! mount | grep -E '^[^ ]+ on /target type ' | grep -q 'usrquota'; then
+        if ! run_cmd mount -o remount,usrquota "$TARGET"; then
+            if ! run_cmd chroot "$TARGET" mount -o remount,usrquota /; then
+                fail "Could not remount /target with usrquota (live remount and chroot remount both failed)"
+                return 1
+            fi
+        fi
+        log "Remounted $TARGET with usrquota"
+    else
+        log "$TARGET already mounted with usrquota"
+    fi
+
+    run_cmd chroot "$TARGET" quotacheck -cumf / || { fail "quotacheck -cumf / failed in target"; return 1; }
+    run_cmd chroot "$TARGET" quotaon -u / || { fail "quotaon -u / failed in target"; return 1; }
+
+    avail_kb="$(df -Pk "$TARGET" | awk 'NR==2 {print $4}')"
+    case "$avail_kb" in ''|*[!0-9]*) fail "Could not determine free space on $TARGET (got '$avail_kb')"; return 1 ;; esac
+
+    limit_kb=$((avail_kb - RESERVED_FOR_ADMIN_KB))
+    if [ "$limit_kb" -le 0 ]; then
+        fail "Not enough disk space to reserve 1 GiB for admin (available ${avail_kb} KB on $TARGET)"
+        return 1
+    fi
+    inode_limit=$((limit_kb / 4))
+    [ "$inode_limit" -ge 1 ] || inode_limit=1
+    limit_gb=$((limit_kb / 1048576))
+    [ "$limit_gb" -ge 1 ] || limit_gb=1
+
+    printf 'USER=%s\nLIMIT_GB=%s\n' "$RESTRICTED_USER" "$limit_gb" > "$TARGET/etc/mint-user-limit.conf" \
+        || { fail "Could not write /etc/mint-user-limit.conf"; return 1; }
+    chmod 0644 "$TARGET/etc/mint-user-limit.conf" 2>/dev/null || true
+
+    run_cmd chroot "$TARGET" setquota -u "$RESTRICTED_USER" "$limit_kb" "$limit_kb" "$inode_limit" "$inode_limit" / \
+        || { fail "setquota failed for $RESTRICTED_USER on /"; return 1; }
+
+    hard="$(chroot "$TARGET" repquota -u / 2>>"$LOG" | awk -v u="$RESTRICTED_USER" '$1==u {print $5; exit}' || true)"
+    if [ -z "$hard" ] || ! [[ "$hard" =~ ^[0-9]+$ ]] || [ "$hard" -le 0 ]; then
+        fail "Quota verification failed: no active hard block limit reported for $RESTRICTED_USER (got '$hard')"
+        return 1
+    fi
+    log "User quota active for $RESTRICTED_USER: hard=$limit_kb KB inode_hard=$inode_limit (config LIMIT_GB=$limit_gb, avail=${avail_kb} KB)"
+    return 0
+}
+
+install_user_limit_tool() {
+    local bindir="$TARGET/usr/local/bin"
+    local appdir="$TARGET/usr/share/applications"
+    local polkitdir="$TARGET/etc/polkit-1/rules.d"
+
+    mkdir -p "$bindir" "$appdir" "$polkitdir" || { fail "Could not create tool directories"; return 1; }
+
+    cat > "$bindir/mint-user-limit-apply" <<'MINT_LIMIT_APPLY'
+#!/bin/bash
+# Root helper: change the restricted user's ext4 quota limit.
+set -u
+CONF=/etc/mint-user-limit.conf
+APPLY_USAGE="usage: mint-user-limit-apply [--set <GB>]"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "mint-user-limit-apply: must be run as root" >&2
+    exit 1
+fi
+if [ ! -r "$CONF" ]; then
+    echo "mint-user-limit-apply: $CONF is missing or unreadable" >&2
+    exit 1
+fi
+
+USER_NAME="$(sed -n 's/^USER=//p' "$CONF" | head -n 1)"
+CUR_GB="$(sed -n 's/^LIMIT_GB=//p' "$CONF" | head -n 1)"
+NEW_GB="${CUR_GB:-}"
+
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        --set)
+            if [ "$#" -lt 2 ]; then
+                echo "$APPLY_USAGE" >&2
+                exit 2
+            fi
+            NEW_GB="$2"
+            ;;
+        *)
+            echo "$APPLY_USAGE" >&2
+            exit 2
+            ;;
+    esac
+fi
+
+case "${USER_NAME:-}" in
+    ''|*[!a-z0-9_-]*)
+        echo "mint-user-limit-apply: invalid USER value '$USER_NAME' in $CONF" >&2
+        exit 1
+        ;;
+esac
+if ! id -u "$USER_NAME" >/dev/null 2>&1; then
+    echo "mint-user-limit-apply: configured user '$USER_NAME' does not exist" >&2
+    exit 1
+fi
+if id -nG "$USER_NAME" 2>/dev/null | tr ' ' '\n' | grep -qx 'sudo'; then
+    echo "mint-user-limit-apply: refusing to quota user '$USER_NAME' (member of sudo group)" >&2
+    exit 1
+fi
+
+case "${NEW_GB:-}" in
+    ''|*[!0-9]*)
+        echo "mint-user-limit-apply: limit must be a positive integer number of GB (got '$NEW_GB')" >&2
+        exit 1
+        ;;
+esac
+if [ "${#NEW_GB}" -gt 9 ]; then
+    echo "mint-user-limit-apply: limit '$NEW_GB' is too large" >&2
+    exit 1
+fi
+NEW_GB=$((10#$NEW_GB))
+if [ "$NEW_GB" -lt 1 ]; then
+    echo "mint-user-limit-apply: limit must be at least 1 GB" >&2
+    exit 1
+fi
+
+AVAIL_KB="$(df -Pk / | awk 'NR==2 {print $4}')"
+case "${AVAIL_KB:-}" in
+    ''|*[!0-9]*)
+        echo "mint-user-limit-apply: could not determine free space on /" >&2
+        exit 1
+        ;;
+esac
+AVAIL_GB=$((AVAIL_KB / 1048576))
+if [ "$NEW_GB" -gt "$AVAIL_GB" ]; then
+    echo "mint-user-limit-apply: limit ${NEW_GB} GB exceeds available space on / (${AVAIL_GB} GB free)" >&2
+    exit 1
+fi
+
+KB_LIMIT=$((NEW_GB * 1048576))
+INODE_LIMIT=$((KB_LIMIT / 4))
+if [ "$INODE_LIMIT" -lt 1 ]; then
+    INODE_LIMIT=1
+fi
+
+OLD_CONF="$(mktemp "${CONF}.old.XXXXXX")" || exit 1
+TMP_CONF="$(mktemp "${CONF}.new.XXXXXX")" || { rm -f "$OLD_CONF"; exit 1; }
+cp -p "$CONF" "$OLD_CONF" 2>/dev/null || { rm -f "$OLD_CONF" "$TMP_CONF"; echo "mint-user-limit-apply: cannot back up $CONF" >&2; exit 1; }
+
+printf 'USER=%s\nLIMIT_GB=%s\n' "$USER_NAME" "$NEW_GB" > "$TMP_CONF" || {
+    rm -f "$OLD_CONF" "$TMP_CONF"
+    echo "mint-user-limit-apply: could not write temporary config" >&2
+    exit 1
+}
+chmod 0644 "$TMP_CONF" || true
+mv -f "$TMP_CONF" "$CONF" || {
+    rm -f "$OLD_CONF" "$TMP_CONF"
+    echo "mint-user-limit-apply: could not replace $CONF" >&2
+    exit 1
+}
+
+if ! setquota -u "$USER_NAME" "$KB_LIMIT" "$KB_LIMIT" "$INODE_LIMIT" "$INODE_LIMIT" /; then
+    if [ -f "$OLD_CONF" ]; then
+        mv -f "$OLD_CONF" "$CONF" 2>/dev/null || true
+    fi
+    echo "mint-user-limit-apply: setquota failed for '$USER_NAME' on /" >&2
+    exit 1
+fi
+rm -f "$OLD_CONF" 2>/dev/null || true
+echo "Limit for $USER_NAME set to ${NEW_GB} GB (${KB_LIMIT} KB, ${INODE_LIMIT} inodes)"
+MINT_LIMIT_APPLY
+    chmod 0755 "$bindir/mint-user-limit-apply" || { fail "Could not chmod mint-user-limit-apply"; return 1; }
+
+    cat > "$bindir/mint-user-limit" <<'MINT_LIMIT_GUI'
+#!/bin/bash
+# Show/change the restricted user's storage limit (zenity GUI or --set N CLI).
+# The GUI is launched from the desktop entry via `pkexec mint-user-limit` so it
+# runs as root (quota -u can read usage and apply runs directly without a
+# second auth prompt). The --set N CLI path still uses the root apply helper
+# (directly when root, otherwise through pkexec).
+set -u
+CONF=/etc/mint-user-limit.conf
+APPLY=/usr/local/bin/mint-user-limit-apply
+TITLE="Set User Storage Limit"
+
+if [ "${1:-}" = "--set" ]; then
+    if [ "$#" -lt 2 ]; then
+        echo "usage: mint-user-limit --set <GB>" >&2
+        exit 2
+    fi
+    if [ "$(id -u)" -eq 0 ]; then
+        exec "$APPLY" --set "$2"
+    fi
+    if command -v pkexec >/dev/null 2>&1; then
+        exec pkexec "$APPLY" --set "$2"
+    fi
+    exec "$APPLY" --set "$2"
+fi
+
+if [ ! -r "$CONF" ]; then
+    if command -v zenity >/dev/null 2>&1; then
+        zenity --error --title "$TITLE" --width 460 --text "Configuration file $CONF was not found." >/dev/null 2>&1 || true
+    else
+        echo "mint-user-limit: $CONF was not found" >&2
+    fi
+    exit 1
+fi
+
+USER_NAME="$(sed -n 's/^USER=//p' "$CONF" | head -n 1)"
+CUR_GB="$(sed -n 's/^LIMIT_GB=//p' "$CONF" | head -n 1)"
+
+USED_KB=""
+if command -v quota >/dev/null 2>&1; then
+    USED_KB="$(quota -u "$USER_NAME" -w -f / 2>/dev/null | awk '$1=="/" {print $2; exit}')"
+fi
+case "${USED_KB:-}" in ''|*[!0-9]*) USED_KB="" ;; esac
+
+if [ -n "$USED_KB" ]; then
+    USED_HUMAN="$((USED_KB / 1024)) MB"
+    if [ "$USED_KB" -ge 1048576 ]; then
+        USED_HUMAN="$(awk -v kb="$USED_KB" 'BEGIN { printf "%.2f GB", kb / 1048576 }')"
+    fi
+    USED_LINE="Current usage for $USER_NAME: $USED_HUMAN ($USED_KB KB)"
+else
+    USED_LINE="Current usage for $USER_NAME: unknown (requires root quota query)"
+fi
+
+PROMPT_TEXT="Account: $USER_NAME
+Current limit: ${CUR_GB:-unknown} GB
+$USED_LINE
+
+Enter the new maximum storage limit in GB:"
+
+if command -v zenity >/dev/null 2>&1; then
+    NEW_GB="$(zenity --entry --title "$TITLE" --width 460 --text "$PROMPT_TEXT" 2>/dev/null)" || exit 0
+else
+    printf '%s\n' "$PROMPT_TEXT"
+    read -r NEW_GB || exit 1
+fi
+
+case "${NEW_GB:-}" in
+    ''|*[!0-9]*)
+        if command -v zenity >/dev/null 2>&1; then
+            zenity --error --title "$TITLE" --width 460 --text "Please enter a positive whole number of GB." >/dev/null 2>&1 || true
+        else
+            echo "mint-user-limit: limit must be a positive whole number of GB" >&2
+        fi
+        exit 1
+        ;;
+esac
+NEW_GB=$((10#$NEW_GB))
+if [ "$NEW_GB" -lt 1 ]; then
+    if command -v zenity >/dev/null 2>&1; then
+        zenity --error --title "$TITLE" --width 460 --text "The limit must be at least 1 GB." >/dev/null 2>&1 || true
+    else
+        echo "mint-user-limit: limit must be at least 1 GB" >&2
+    fi
+    exit 1
+fi
+
+if [ -n "$USED_KB" ]; then
+    NEW_KB=$((NEW_GB * 1048576))
+    if [ "$NEW_KB" -lt "$USED_KB" ]; then
+        if command -v zenity >/dev/null 2>&1; then
+            if ! zenity --question --title "$TITLE" --width 460 \
+                --text "The new limit (${NEW_GB} GB) is below the current usage (${USED_HUMAN}).\nExisting files will remain, but no new data can be written until usage drops below the limit.\n\nContinue?" ; then
+                exit 0
+            fi
+        else
+            printf 'New limit (%s GB) is below current usage; continue? [y/N] ' "$NEW_GB"
+            read -r answer || exit 1
+            case "$answer" in y|Y|yes|YES) ;; *) exit 0 ;; esac
+        fi
+    fi
+fi
+
+if [ "$(id -u)" -eq 0 ]; then
+    OUTPUT="$("$APPLY" --set "$NEW_GB" 2>&1)"
+    STATUS=$?
+else
+    OUTPUT="$(pkexec "$APPLY" --set "$NEW_GB" 2>&1)"
+    STATUS=$?
+fi
+if [ "$STATUS" -ne 0 ]; then
+    if command -v zenity >/dev/null 2>&1; then
+        zenity --error --title "$TITLE" --width 520 --text "Failed to apply the new limit:\n\n$OUTPUT" >/dev/null 2>&1 || true
+    else
+        printf 'mint-user-limit: %s\n' "$OUTPUT" >&2
+    fi
+    exit 1
+fi
+
+if command -v zenity >/dev/null 2>&1; then
+    zenity --info --title "$TITLE" --width 460 --text "Storage limit updated.\n\n$OUTPUT" >/dev/null 2>&1 || true
+else
+    printf '%s\n' "$OUTPUT"
+fi
+exit 0
+MINT_LIMIT_GUI
+    chmod 0755 "$bindir/mint-user-limit" || { fail "Could not chmod mint-user-limit"; return 1; }
+
+    cat > "$appdir/mint-user-limit.desktop" <<'MINT_LIMIT_DESKTOP'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Set User Storage Limit
+Comment=Change the restricted user's storage quota
+Exec=pkexec /usr/local/bin/mint-user-limit
+Icon=drive-harddisk
+Terminal=false
+Categories=System;Settings;
+StartupNotify=true
+MINT_LIMIT_DESKTOP
+    chmod 0644 "$appdir/mint-user-limit.desktop" 2>/dev/null || true
+
+    cat > "$polkitdir/60-mint-user-limit.rules" <<'MINT_LIMIT_POLKIT'
+// Allow only members of the sudo group to change the restricted user's quota.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec") {
+        var prog = action.lookup("program");
+        if (prog == "/usr/local/bin/mint-user-limit-apply" ||
+            prog == "/usr/local/bin/mint-user-limit") {
+            if (subject.isInGroup("sudo")) {
+                return polkit.Result.AUTH_ADMIN_KEEP;
+            }
+            return polkit.Result.NOT_AUTHORIZED;
+        }
+    }
+});
+MINT_LIMIT_POLKIT
+    chmod 0644 "$polkitdir/60-mint-user-limit.rules" 2>/dev/null || true
+
+    [ -x "$bindir/mint-user-limit" ] && [ -x "$bindir/mint-user-limit-apply" ] \
+        && [ -f "$appdir/mint-user-limit.desktop" ] && [ -f "$polkitdir/60-mint-user-limit.rules" ] \
+        || { fail "mint-user-limit tool installation verification failed"; return 1; }
+    log "Installed mint-user-limit GUI, root apply helper, desktop entry and polkit rule"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Restricted-user launcher hiding
+# ---------------------------------------------------------------------------
+hide_launchers() {
+    local dir="$TARGET/home/$RESTRICTED_USER/.local/share/applications"
+    local item base label src dest parent tf tb found_timekpr=0
+    local -a items=(
+        "mintinstall.desktop:Software Manager"
+        "mintupdate.desktop:Update Manager"
+        "gnome-disks.desktop:Disks"
+        "gparted.desktop:GParted"
+        "users-admin.desktop:Users and Groups"
+    )
+
+    if [ -z "${RESTRICTED_USER:-}" ] || [ -z "${RESTRICTED_UID:-}" ]; then
+        fail "Restricted user not created before hiding launchers"
+        return 1
+    fi
+    mkdir -p "$dir" || { fail "Could not create $dir"; return 1; }
+
+    for item in "${items[@]}"; do
+        base="${item%%:*}"
+        label="${item#*:}"
+        src=""
+        for parent in "$TARGET/usr/share/applications" "$TARGET/usr/local/share/applications" "$TARGET/var/lib/snapd/desktop/applications"; do
+            if [ -f "$parent/$base" ]; then
+                src="$parent/$base"
+                break
+            fi
+        done
+        dest="$dir/$base"
+        if [ -n "$src" ]; then
+            awk 'BEGIN { inmain=0; done=0 }
+                 /^\[Desktop Entry\]$/ { print; inmain=1; if (!done) { print "Hidden=true"; done=1 }; next }
+                 /^\[/ { inmain=0 }
+                 inmain && /^Hidden=/ { next }
+                 { print }' "$src" > "$dest" || { fail "Could not write launcher override $dest"; return 1; }
+            if ! grep -q '^Hidden=true$' "$dest"; then
+                printf 'Hidden=true\n' >> "$dest"
+            fi
+            log "Hid launcher $base ($label) for $RESTRICTED_USER (copied from ${src#$TARGET})"
+        else
+            printf '[Desktop Entry]\nType=Application\nName=%s\nHidden=true\nExec=false\n' "$label" > "$dest" \
+                || { fail "Could not write launcher stub $dest"; return 1; }
+            log "Hid launcher $base ($label) for $RESTRICTED_USER (source desktop file missing; wrote Hidden=true stub)"
+        fi
+    done
+
+    # Discover the timekpr admin (SU) entry; skip client/indicator entries.
+    while IFS= read -r tf; do
+        [ -n "$tf" ] || continue
+        tb="${tf##*/}"
+        case "$tb" in
+            *client*|*indicator*) continue ;;
+        esac
+        if grep -qiE '(^|[^a-z])(su|superuser|admin)([^a-z]|$)' "$tf" 2>/dev/null; then
+            dest="$dir/$tb"
+            awk 'BEGIN { inmain=0; done=0 }
+                 /^\[Desktop Entry\]$/ { print; inmain=1; if (!done) { print "Hidden=true"; done=1 }; next }
+                 /^\[/ { inmain=0 }
+                 inmain && /^Hidden=/ { next }
+                 { print }' "$tf" > "$dest" || { fail "Could not write timekpr launcher override $dest"; return 1; }
+            if ! grep -q '^Hidden=true$' "$dest"; then
+                printf 'Hidden=true\n' >> "$dest"
+            fi
+            found_timekpr=1
+            log "Hid timekpr SU launcher $tb for $RESTRICTED_USER"
+        fi
+    done < <(find "$TARGET/usr/share/applications" -maxdepth 1 -type f -name '*timekpr*.desktop' 2>/dev/null | sort)
+
+    if [ "$found_timekpr" -eq 0 ]; then
+        dest="$dir/timekpr-next-superuser.desktop"
+        printf '[Desktop Entry]\nType=Application\nName=(SU) Timekpr-nExT Control Panel\nHidden=true\nExec=false\n' > "$dest" \
+            || { fail "Could not write timekpr launcher stub $dest"; return 1; }
+        log "Hid timekpr SU launcher timekpr-next-superuser.desktop for $RESTRICTED_USER (no SU desktop file found; wrote Hidden=true stub)"
+    fi
+
+    run_cmd chown -R "$RESTRICTED_UID:$RESTRICTED_GID" "$TARGET/home/$RESTRICTED_USER/.local" \
+        || { fail "Could not chown $dir to $RESTRICTED_UID:$RESTRICTED_GID"; return 1; }
+    log "Launcher hiding complete in $dir"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Verification of restricted-user setup
+# ---------------------------------------------------------------------------
+verify_restricted_setup() {
+    local uid="" groups="" mode="" sample="" sample_rel="" hard=""
+    local admin_home="$TARGET/home/$TARGET_USER"
+    local res_home="$TARGET/home/$RESTRICTED_USER"
+
+    if [ ! -x "$TARGET/usr/sbin/runuser" ] && [ ! -x "$TARGET/bin/runuser" ] && [ ! -x "$TARGET/usr/bin/runuser" ]; then
+        fail "runuser not found in target; cannot run restricted-user verification"
+        return 1
+    fi
+
+    uid="$(chroot "$TARGET" id -u "$RESTRICTED_USER" 2>/dev/null || true)"
+    if [ -z "$uid" ]; then
+        fail "Restricted user $RESTRICTED_USER does not exist in target"
+        return 1
+    fi
+    if [ "$uid" = "1000" ] || [ "$uid" = "0" ]; then
+        fail "Restricted user $RESTRICTED_USER has forbidden uid $uid"
+        return 1
+    fi
+    log "PASS: restricted user $RESTRICTED_USER exists with uid $uid (not 1000/root)"
+
+    groups="$(chroot "$TARGET" id -nG "$RESTRICTED_USER" 2>/dev/null || true)"
+    if printf ' %s ' "$groups" | grep -Eq ' (sudo|adm|lpadmin|sambashare|dialout|cdrom) '; then
+        fail "Restricted user $RESTRICTED_USER is in forbidden groups: $groups"
+        return 1
+    fi
+    log "PASS: restricted user groups ($groups) exclude sudo/adm/lpadmin/sambashare/dialout/cdrom"
+
+    mode="$(stat -c '%a' "$admin_home" 2>/dev/null || true)"
+    if [ "$mode" != "700" ]; then
+        fail "Admin home $admin_home mode is '$mode' (expected 700)"
+        return 1
+    fi
+    log "PASS: admin home $admin_home mode is 700"
+
+    mode="$(stat -c '%a' "$res_home" 2>/dev/null || true)"
+    if [ "$mode" != "700" ]; then
+        fail "Restricted home $res_home mode is '$mode' (expected 700)"
+        return 1
+    fi
+    log "PASS: restricted home $res_home mode is 700"
+
+    if chroot "$TARGET" runuser -u "$RESTRICTED_USER" -- touch /srv/shared/.ro-test >>"$LOG" 2>&1; then
+        rm -f "$TARGET/srv/shared/.ro-test" 2>/dev/null || true
+        fail "Restricted user $RESTRICTED_USER could write to /srv/shared"
+        return 1
+    fi
+    if [ -e "$TARGET/srv/shared/.ro-test" ]; then
+        rm -f "$TARGET/srv/shared/.ro-test" 2>/dev/null || true
+        fail "A write test file appeared in /srv/shared despite restricted user"
+        return 1
+    fi
+    log "PASS: restricted user cannot create files in /srv/shared"
+
+    sample="$(find "$TARGET/srv/shared" -type f 2>/dev/null | sort | head -n 1)"
+    if [ -n "$sample" ]; then
+        sample_rel="${sample#$TARGET}"
+        if ! chroot "$TARGET" runuser -u "$RESTRICTED_USER" -- test -r "$sample_rel" >>"$LOG" 2>&1; then
+            fail "Restricted user cannot read shared sample file $sample_rel"
+            return 1
+        fi
+        log "PASS: restricted user can read shared sample file $sample_rel"
+    else
+        log "PASS: no sample file in /srv/shared to test readability (skipped)"
+    fi
+
+    if ! chroot "$TARGET" runuser -u "$TARGET_USER" -- sh -c 'touch /srv/shared/.admin-test && rm -f /srv/shared/.admin-test' >>"$LOG" 2>&1; then
+        rm -f "$TARGET/srv/shared/.admin-test" 2>/dev/null || true
+        fail "Admin user $TARGET_USER cannot write to /srv/shared"
+        return 1
+    fi
+    log "PASS: admin user $TARGET_USER can create/remove files in /srv/shared"
+
+    hard="$(chroot "$TARGET" repquota -u / 2>>"$LOG" | awk -v u="$RESTRICTED_USER" '$1==u {print $5; exit}' || true)"
+    if [ -z "$hard" ] || ! [[ "$hard" =~ ^[0-9]+$ ]] || [ "$hard" -le 0 ]; then
+        fail "Quota is not active for $RESTRICTED_USER (repquota hard limit '$hard')"
+        return 1
+    fi
+    log "PASS: quota active for $RESTRICTED_USER (hard block limit ${hard} KB)"
+
+    if [ ! -x "$TARGET/usr/local/bin/mint-user-limit" ] || [ ! -x "$TARGET/usr/local/bin/mint-user-limit-apply" ] \
+       || [ ! -f "$TARGET/etc/mint-user-limit.conf" ] || [ ! -f "$TARGET/usr/share/applications/mint-user-limit.desktop" ] \
+       || [ ! -f "$TARGET/etc/polkit-1/rules.d/60-mint-user-limit.rules" ]; then
+        fail "mint-user-limit tool files/config are incomplete in target"
+        return 1
+    fi
+    log "PASS: mint-user-limit tool, helper, config, desktop entry and polkit rule present"
+
+    if [ -L "$TARGET/etc/systemd/system/multi-user.target.wants/timekprd.service" ] \
+       || [ -e "$TARGET/etc/systemd/system/multi-user.target.wants/timekprd.service" ] \
+       || chroot "$TARGET" systemctl is-enabled timekprd 2>/dev/null | grep -qx 'enabled'; then
+        log "PASS: timekprd service enabled"
+    else
+        fail "timekprd service is not enabled in target"
+        return 1
+    fi
+
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# CoMaps (prebuilt payload, optional)
+# ---------------------------------------------------------------------------
+install_comaps() {
+    local src="$DATA_MNT/apps/comaps"
+    local mapdir="" f dest_dir
+
+    if [ ! -f "$src/CoMaps" ] || [ ! -x "$src/CoMaps" ]; then
+        log "WARNING: CoMaps payload not present; skipping CoMaps install"
+        return 0
+    fi
+    log "Installing CoMaps from $src"
+
+    mkdir -p "$TARGET/opt/comaps" "$TARGET/usr/local/bin" "$TARGET/usr/share/applications" \
+        || { fail "Could not create CoMaps install directories"; return 1; }
+    run_cmd cp -a "$src/." "$TARGET/opt/comaps/" || { fail "Could not copy CoMaps payload to /opt/comaps"; return 1; }
+
+    cat > "$TARGET/usr/local/bin/comaps" <<'COMAPS_WRAPPER'
+#!/bin/sh
+exec /opt/comaps/CoMaps "$@"
+COMAPS_WRAPPER
+    chmod 0755 "$TARGET/usr/local/bin/comaps" || { fail "Could not chmod comaps wrapper"; return 1; }
+
+    cat > "$TARGET/usr/share/applications/comaps.desktop" <<'COMAPS_DESKTOP'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=CoMaps
+Comment=Offline maps and navigation
+Exec=/usr/local/bin/comaps %U
+Icon=comaps
+Terminal=false
+Categories=Education;Science;Geology;Geography;
+StartupNotify=true
+COMAPS_DESKTOP
+    chmod 0644 "$TARGET/usr/share/applications/comaps.desktop" 2>/dev/null || true
+
+    mapdir="$src/maps"
+    if [ ! -d "$mapdir" ]; then
+        mapdir="$(find "$src" -maxdepth 4 -type f -name '*.mwm' 2>/dev/null | sort | head -n 1)"
+        [ -n "$mapdir" ] && mapdir="${mapdir%/*}"
+    fi
+    if [ -z "$mapdir" ] || [ ! -d "$mapdir" ]; then
+        log "WARNING: no CoMaps maps directory found in payload; skipping map preload"
+    else
+        log "Preloading CoMaps maps from $mapdir"
+        dest_dir="$TARGET/home/$TARGET_USER/.local/share/CoMaps"
+        mkdir -p "$dest_dir" || { fail "Could not create $dest_dir"; return 1; }
+        local had_nullglob=0
+        shopt -q nullglob && had_nullglob=1
+        shopt -s nullglob
+        for f in "$mapdir"/*.mwm; do
+            cp -f "$f" "$dest_dir/" >>"$LOG" 2>&1 || { shopt -u nullglob; [ "$had_nullglob" -eq 1 ] || true; fail "Could not copy map $f to admin CoMaps dir"; return 1; }
+        done
+        if [ -n "${RESTRICTED_USER:-}" ]; then
+            dest_dir="$TARGET/home/$RESTRICTED_USER/.local/share/CoMaps"
+            mkdir -p "$dest_dir" || { shopt -u nullglob; fail "Could not create $dest_dir"; return 1; }
+            for f in "$mapdir"/*.mwm; do
+                cp -f "$f" "$dest_dir/" >>"$LOG" 2>&1 || { shopt -u nullglob; fail "Could not copy map $f to restricted CoMaps dir"; return 1; }
+            done
+        fi
+        [ "$had_nullglob" -eq 1 ] || shopt -u nullglob
+    fi
+
+    run_cmd chown -R 1000:1000 "$TARGET/home/$TARGET_USER/.local/share/CoMaps" 2>/dev/null || true
+    if [ -n "${RESTRICTED_USER:-}" ] && [ -n "${RESTRICTED_UID:-}" ]; then
+        run_cmd chown -R "$RESTRICTED_UID:$RESTRICTED_GID" "$TARGET/home/$RESTRICTED_USER/.local/share/CoMaps" 2>/dev/null || true
+    fi
+
+    if [ ! -x "$TARGET/usr/local/bin/comaps" ] || [ ! -f "$TARGET/opt/comaps/CoMaps" ] \
+       || [ ! -f "$TARGET/usr/share/applications/comaps.desktop" ]; then
+        fail "CoMaps installation verification failed under /opt/comaps"
+        return 1
+    fi
+    log "CoMaps installed at /opt/comaps with launcher and desktop entry"
+    return 0
 }
 
 configure_recoll_defaults() {
@@ -807,15 +1647,32 @@ attempt() {
 
     copy_user_files || return 1
 
+    read_second_user || return 1
+    create_restricted_user || return 1
+
+    # Harden the admin home after user files are copied/chowned.
+    chown 1000:1000 "$TARGET/home/$TARGET_USER" >>"$LOG" 2>&1 || { fail "Could not chown /home/$TARGET_USER to 1000:1000"; return 1; }
+    chmod 0700 "$TARGET/home/$TARGET_USER" || { fail "Could not chmod 0700 /home/$TARGET_USER"; return 1; }
+    log "Admin home /home/$TARGET_USER set to mode 0700"
+
+    setup_shared_dir || return 1
+
     apt_local_stage || return 1
     enable_dictd_service || return 1
     configure_recoll_defaults || return 1
+    enable_timekpr_service || return 1
+    setup_user_quota || return 1
+    install_user_limit_tool || return 1
+    hide_launchers || return 1
+
     install_verdad || return 1
     install_freecad || return 1
     install_prusaslicer || return 1
     install_calibre || return 1
+    install_comaps || return 1
     install_driver_check || return 1
     install_ppa_config || return 1
+    verify_restricted_setup || return 1
 
     # Refresh desktop/icon caches if the helpers exist (best effort).
     chroot "$TARGET" update-desktop-database -q /usr/share/applications >>"$LOG" 2>&1 || true

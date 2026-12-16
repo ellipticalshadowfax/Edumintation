@@ -4,8 +4,10 @@
 #
 # Layout:
 #   staging/files/**            -> $MNT/files/**        (mirrored to user's home at install)
+#   staging/shared/**           -> $MNT/shared/**      (copied to /srv/shared, read-only for restricted user)
 #   staging/debs/*.deb          -> resolved deps + added to $MNT/debs repo + extra-packages.txt
-#   staging/apps/<app>/**       -> $MNT/apps/<app>/**  (replaces old AppImage/tarball in that app dir)
+#   staging/apps/<app>/**       -> $MNT/apps/<app>/**  (replaces old AppImage/tarball in that app dir;
+#                                                        e.g. apps/comaps/ prebuilt payload)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -72,7 +74,14 @@ if [ "$DRY_RUN" = 1 ] || [ -n "$(find "$STAGING/files" -mindepth 1 -print -quit 
     rsync "${RSYNC_OPTS[@]}" --exclude='.DS_Store' "$STAGING/files/" "$MOUNT/files/"
 fi
 
-# 2. App payload overrides.
+# 2. Shared read-only folder -> /srv/shared on the target.
+mkdir -p "$STAGING/shared"
+if [ "$DRY_RUN" = 1 ] || [ -n "$(find "$STAGING/shared" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    log "syncing shared/ -> $MOUNT/shared/"
+    rsync "${RSYNC_OPTS[@]}" --delete "$STAGING/shared/" "$MOUNT/shared/"
+fi
+
+# 3. App payload overrides.
 mkdir -p "$STAGING/apps"
 for appdir in "$STAGING/apps"/*/; do
     [ -d "$appdir" ] || continue
@@ -93,7 +102,7 @@ for appdir in "$STAGING/apps"/*/; do
     rsync "${RSYNC_OPTS[@]}" "$appdir" "$dest/"
 done
 
-# 3. Extra .deb drop-ins: resolve deps on this online workstation, then copy the
+# 4. Extra .deb drop-ins: resolve deps on this online workstation, then copy the
 #    updated local repo + extra-packages.txt to the stick.
 DEBS_SRC="$STAGING/debs"
 mkdir -p "$DEBS_SRC"

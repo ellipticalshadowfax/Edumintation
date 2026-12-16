@@ -409,26 +409,33 @@ valid_username() {
 collect_identity() {
     local sep=$'\x1f' out rc
     local hostname="" fullname="" username="" pw1="" pw2=""
+    local second_username="" second_pw1="" second_pw2=""
     local -a errors=()
 
     while :; do
         out="$(zenity --forms --title "Machine Details" --width 540 --separator="$sep" \
-            --text "Enter the details for this machine.\n\nHostname: letters, digits, dots and hyphens (1-63 chars, no leading/trailing hyphen or dot).\nUsername: lowercase letter first, then lowercase letters/digits/hyphens/underscores (max 32).\nThe secret is entered twice; auto-login stays disabled." \
+            --text "Enter the details for this machine.\n\nHostname: letters, digits, dots and hyphens (1-63 chars, no leading/trailing hyphen or dot).\nUsername: lowercase letter first, then lowercase letters/digits/hyphens/underscores (max 32).\nThe secret is entered twice; auto-login stays disabled.\n\nRestricted account: a second desktop login with NO admin rights (cannot use sudo or change the system). It can read a read-only shared folder. Restricted username follows the same rules as Username and must differ from the admin username; its secret is entered twice." \
             --add-entry="Hostname" \
             --add-entry="Full name" \
             --add-entry="Username" \
             --add-password="Secret" \
-            --add-password="Confirm secret")"
+            --add-password="Confirm secret" \
+            --add-entry="Restricted username" \
+            --add-password="Restricted secret" \
+            --add-password="Confirm restricted secret")"
         rc=$?
         if [ "$rc" -ne 0 ]; then
             cancel_install "Machine details form cancelled (rc=$rc)"
         fi
-        IFS="$sep" read -r hostname fullname username pw1 pw2 <<< "$out"
+        IFS="$sep" read -r hostname fullname username pw1 pw2 second_username second_pw1 second_pw2 <<< "$out"
         hostname="$(trim "${hostname:-}")"
         fullname="$(trim "${fullname:-}")"
         username="$(trim "${username:-}")"
         pw1="${pw1:-}"
         pw2="${pw2:-}"
+        second_username="$(trim "${second_username:-}")"
+        second_pw1="${second_pw1:-}"
+        second_pw2="${second_pw2:-}"
 
         errors=()
         if ! valid_hostname "$hostname"; then
@@ -448,6 +455,18 @@ collect_identity() {
             errors+=("Secret must not contain line breaks.")
         elif [ "$pw1" != "$pw2" ]; then
             errors+=("The two secret entries do not match.")
+        fi
+        if ! valid_username "$second_username"; then
+            errors+=("Restricted username is invalid (must start with a lowercase letter; lowercase letters, digits, hyphens, underscores only; max 32 chars; not a reserved system name).")
+        elif [ "$second_username" = "$username" ]; then
+            errors+=("Restricted username must differ from the admin username.")
+        fi
+        if [ -z "$second_pw1" ]; then
+            errors+=("Restricted secret must not be empty.")
+        elif [[ "$second_pw1" == *$'\n'* ]] || [[ "$second_pw1" == *$'\r'* ]]; then
+            errors+=("Restricted secret must not contain line breaks.")
+        elif [ "$second_pw1" != "$second_pw2" ]; then
+            errors+=("The two restricted secret entries do not match.")
         fi
 
         if [ "${#errors[@]}" -eq 0 ]; then
@@ -470,7 +489,29 @@ collect_identity() {
     TARGET_USERNAME="$username"
     TARGET_SECRET1="$pw1"
     TARGET_SECRET2="$pw2"
+    TARGET_SECOND_USERNAME="$second_username"
+    TARGET_SECOND_SECRET1="$second_pw1"
+    TARGET_SECOND_SECRET2="$second_pw2"
     log "Identity collected: hostname=$TARGET_HOSTNAME username=$TARGET_USERNAME"
+    log "Restricted identity collected: username=$TARGET_SECOND_USERNAME"
+}
+
+# Write the restricted account's username and password (two lines) to a
+# root-only file on tmpfs for provision.sh to read from the live environment.
+write_second_user_file() {
+    local dir=/run/mint-autoinstall old_umask
+    mkdir -p "$dir" || return 1
+    chmod 0700 "$dir" || return 1
+    old_umask="$(umask)"
+    umask 077
+    if ! printf '%s\n%s\n' "$TARGET_SECOND_USERNAME" "$TARGET_SECOND_SECRET2" > "$dir/second-user"; then
+        umask "$old_umask"
+        return 1
+    fi
+    umask "$old_umask"
+    chmod 0600 "$dir/second-user" || return 1
+    log "Wrote restricted credentials to $dir/second-user (username=$TARGET_SECOND_USERNAME)"
+    return 0
 }
 
 write_debconf_values() {
@@ -504,6 +545,8 @@ main() {
     local boot_disk
 
     log "Starting Mint unattended pre-install dialog"
+    # Clear any stale restricted-account credentials from an earlier run.
+    rm -f /run/mint-autoinstall/second-user 2>/dev/null || true
     locate_debconf_helpers || log "WARNING: d-i debconf helpers not found; falling back to debconf-communicate"
     log "debconf channel: helper=${DEBCONF_SET:-none} DEBIAN_HAS_FRONTEND=${DEBIAN_HAS_FRONTEND:-unset} DEBCONF_REDIR=${DEBCONF_REDIR:-unset}"
     if ! command -v zenity >/dev/null 2>&1; then
@@ -525,6 +568,12 @@ main() {
     confirm_erase
     warn_missing_nic_drivers
     collect_identity
+
+    if ! write_second_user_file; then
+        zenity --error --title "Failed to Save Restricted Account" --width 520 \
+            --text "The restricted account credentials could not be saved. The installation was stopped before any disk was modified." >/dev/null 2>&1 || true
+        abort_install "Failed to write second user credentials"
+    fi
 
     if ! write_debconf_values; then
         zenity --error --title "Failed to Save Install Answers" --width 520 \

@@ -19,6 +19,38 @@ network-manager-openvpn
 network-manager-openvpn-gnome
 recoll
 
+# Restricted-user / parental controls / educational software
+quota
+timekpr-next
+gcompris-qt
+tuxmath
+qalculate-gtk
+gnuplot
+stellarium
+krita
+kalzium
+step
+solfege
+kbruch
+dia
+
+# CoMaps Qt6 runtime dependencies
+libqt6core6t64
+libqt6gui6t64
+libqt6widgets6t64
+libqt6network6t64
+libqt6dbus6t64
+libqt6xml6t64
+libqt6printsupport6t64
+libqt6opengl6t64
+libqt6openglwidgets6t64
+libqt6svg6
+libqt6positioning6
+libqt6positioning6-plugins
+qt6-qpa-plugins
+qt6-image-formats-plugins
+geoclue-2.0
+
 # APT sources used only to resolve/download the payload on the online build
 # host. All are marked [trusted=yes] so no keyrings are needed. Pinning for
 # jammy is set by scripts/refresh-payload.sh (jammy only supplies packages not
@@ -27,4 +59,5 @@ deb [trusted=yes arch=amd64] http://archive.ubuntu.com/ubuntu noble main univers
 deb [trusted=yes arch=amd64] http://archive.ubuntu.com/ubuntu noble-updates main universe
 deb [trusted=yes arch=amd64] https://ppa.launchpadcontent.net/inkscape.dev/stable/ubuntu noble main
 deb [trusted=yes arch=amd64] https://ppa.launchpadcontent.net/libreoffice/ppa/ubuntu noble main
+deb [trusted=yes arch=amd64] https://ppa.launchpadcontent.net/mjasnik/ppa/ubuntu noble main
 deb [trusted=yes arch=amd64] http://archive.ubuntu.com/ubuntu jammy main universe
