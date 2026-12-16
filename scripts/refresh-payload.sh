@@ -1,0 +1,534 @@
+#!/usr/bin/env bash
+#
+# Refresh the offline MINT_DATA payload for the Linux Mint 22.3 autoinstall.
+#
+#   - Resolves and downloads the full APT dependency closure for the packages
+#     in config/packages.list (plus any extra packages or dropped .debs) into
+#     payload/debs/ using a throwaway, root-less APT state on this build host.
+#   - Regenerates payload/debs/Packages.gz with dpkg-scanpackages.
+#   - Downloads the latest stable FreeCAD x86_64 AppImage, the pinned
+#     PrusaSlicer 2.8.1 official AppImage and the Calibre x86_64 tarball into
+#     payload/apps/, with README files recording URL/version/sha256.
+#   - Unpacks the Verdad AppImage zip into payload/apps/verdad/.
+#   - Mirrors ~/.sword into payload/files/.sword/ when present.
+#
+# Safe to re-run; existing downloads are reused and Packages.gz is rebuilt.
+#
+# Usage:
+#   scripts/refresh-payload.sh [options] [extra-package ...]
+#
+# Options:
+#   --deb PATH      Add a local .deb to payload/debs and pull its missing deps.
+#                   May be given more than once.
+#   --skip-apps     Skip FreeCAD/Calibre/Verdad downloads (APT repo only).
+#   --skip-files    Skip copying ~/.sword.
+#   -h, --help      Show this help.
+#
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+CONFIG_FILE="${CONFIG_FILE:-$PROJECT_DIR/config/packages.list}"
+PAYLOAD_DIR="${PAYLOAD_DIR:-$PROJECT_DIR/payload}"
+DEBS_DIR="$PAYLOAD_DIR/debs"
+APPS_DIR="$PAYLOAD_DIR/apps"
+FILES_DIR="$PAYLOAD_DIR/files"
+SCRATCH_DIR="${SCRATCH_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/mint-autoinstall}"
+APT_STATE="${APT_STATE:-$SCRATCH_DIR/mint-payload-apt}"
+SWORD_SRC="${SWORD_SRC:-$HOME/.sword}"
+VERDAD_ZIP="${VERDAD_ZIP:-$PROJECT_DIR/assets/verdad-linux-x86_64.zip}"
+WORK_DIR="$SCRATCH_DIR/refresh-work"
+
+FREECAD_API="https://api.github.com/repos/FreeCAD/FreeCAD/releases/latest"
+PRUSA_API="https://api.github.com/repos/prusa3d/PrusaSlicer/releases/tags/version_2.8.1"
+PRUSA_VERSION="2.8.1"
+PRUSA_ASSET="PrusaSlicer-2.8.1+linux-x64-newer-distros-GTK3-202409181416.AppImage"
+CALIBRE_DIST_URL="https://calibre-ebook.com/dist/linux-x86_64"
+
+EXTRA_DEBS=()
+EXTRA_PKGS=()
+SKIP_APPS=0
+SKIP_FILES=0
+
+log()  { printf '[refresh-payload] %s\n' "$*"; }
+warn() { printf '[refresh-payload] WARNING: %s\n' "$*" >&2; }
+die()  { printf '[refresh-payload] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "${BASH_SOURCE[0]}"; }
+
+while (($#)); do
+  case "$1" in
+    --deb)
+      [[ $# -ge 2 ]] || die "--deb requires a path"
+      EXTRA_DEBS+=("$2")
+      shift 2
+      ;;
+    --deb=*)
+      EXTRA_DEBS+=("${1#--deb=}")
+      shift
+      ;;
+    --skip-apps)
+      SKIP_APPS=1
+      shift
+      ;;
+    --skip-files)
+      SKIP_FILES=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      while (($#)); do EXTRA_PKGS+=("$1"); shift; done
+      ;;
+    -*)
+      die "unknown option: $1 (try --help)"
+      ;;
+    *)
+      EXTRA_PKGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+command -v apt-get >/dev/null || die "apt-get not found"
+command -v dpkg-scanpackages >/dev/null || die "dpkg-scanpackages not found (dpkg-dev)"
+command -v dpkg-deb >/dev/null || die "dpkg-deb not found"
+command -v curl >/dev/null || die "curl not found"
+command -v python3 >/dev/null || die "python3 not found"
+[[ -f "$CONFIG_FILE" ]] || die "config file not found: $CONFIG_FILE"
+
+mkdir -p "$DEBS_DIR" "$APPS_DIR" "$FILES_DIR" "$SCRATCH_DIR" "$WORK_DIR"
+
+# ---------------------------------------------------------------------------
+# 1. Add dropped .debs to the local repo and collect package requests.
+# ---------------------------------------------------------------------------
+DROPPED_SPECS=()   # pkg=version requests so apt resolves the exact dropped deb
+for deb in "${EXTRA_DEBS[@]}"; do
+  [[ -f "$deb" ]] || die "dropped .deb not found: $deb"
+  dpkg-deb --info "$deb" >/dev/null 2>&1 || die "not a valid .deb: $deb"
+  cp -f -- "$deb" "$DEBS_DIR/$(basename -- "$deb")"
+  pkg="$(dpkg-deb -f "$deb" Package)"
+  ver="$(dpkg-deb -f "$deb" Version)"
+  arch="$(dpkg-deb -f "$deb" Architecture)"
+  [[ "$arch" == "amd64" || "$arch" == "all" ]] \
+    || warn "$(basename -- "$deb") has architecture $arch, target is amd64"
+  DROPPED_SPECS+=("${pkg}=${ver}")
+  # Remember dropped package names so preseed/provision.sh installs them too.
+  extra_list="$PAYLOAD_DIR/extra-packages.txt"
+  touch "$extra_list"
+  grep -qxF "$pkg" "$extra_list" || printf '%s\n' "$pkg" >> "$extra_list"
+  log "queued dropped deb: $pkg $ver ($arch)"
+done
+
+# ---------------------------------------------------------------------------
+# 2. Build the temporary root-less APT configuration.
+# ---------------------------------------------------------------------------
+mkdir -p \
+  "$APT_STATE/etc/apt/sources.list.d" \
+  "$APT_STATE/etc/apt/apt.conf.d" \
+  "$APT_STATE/etc/apt/preferences.d" \
+  "$APT_STATE/etc/apt/trusted.gpg.d" \
+  "$APT_STATE/var/lib/apt/lists/partial" \
+  "$APT_STATE/var/lib/dpkg" \
+  "$APT_STATE/var/cache/apt/archives/partial"
+# Deliberately empty: we want the full closure, not just what this host lacks.
+: > "$APT_STATE/var/lib/dpkg/status"
+
+grep -E '^[[:space:]]*deb[[:space:]]' "$CONFIG_FILE" > "$APT_STATE/etc/apt/sources.list" \
+  || die "no deb source lines found in $CONFIG_FILE"
+# Local repo for dropped .debs / re-resolving existing payload debs.
+printf 'deb [trusted=yes arch=amd64] file:%s ./\n' "$DEBS_DIR" \
+  >> "$APT_STATE/etc/apt/sources.list"
+
+# Keep jammy (ICU 70) strictly as a fallback source so analogous packages
+# from the much older release can never win version selection over noble.
+cat > "$APT_STATE/etc/apt/preferences" <<'EOF'
+Package: *
+Pin: release a=jammy
+Pin-Priority: 100
+EOF
+
+cat > "$APT_STATE/etc/apt/apt.conf" <<EOF
+Dir "$APT_STATE";
+Dir::Etc "$APT_STATE/etc/apt";
+Dir::Etc::sourcelist "$APT_STATE/etc/apt/sources.list";
+Dir::Etc::sourceparts "$APT_STATE/etc/apt/sources.list.d";
+Dir::Etc::trusted "$APT_STATE/etc/apt/trusted.gpg";
+Dir::Etc::trustedparts "$APT_STATE/etc/apt/trusted.gpg.d";
+Dir::Etc::preferences "$APT_STATE/etc/apt/preferences";
+Dir::Etc::preferencesparts "$APT_STATE/etc/apt/preferences.d";
+Dir::State "$APT_STATE/var/lib/apt";
+Dir::State::status "$APT_STATE/var/lib/dpkg/status";
+Dir::Cache "$APT_STATE/var/cache/apt";
+APT::Architecture "amd64";
+APT::Architectures "amd64";
+Acquire::Languages "none";
+APT::Get::List-Cleanup "0";
+EOF
+export APT_CONFIG="$APT_STATE/etc/apt/apt.conf"
+
+# ---------------------------------------------------------------------------
+# 3. Parse package list from config and collect requested packages.
+# ---------------------------------------------------------------------------
+CONFIG_PKGS=()
+while IFS= read -r line; do
+  line="${line%%#*}"
+  line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  [[ -z "$line" ]] && continue
+  [[ "$line" == deb[[:space:]]* ]] && continue
+  for word in $line; do
+    CONFIG_PKGS+=("$word")
+  done
+done < "$CONFIG_FILE"
+
+REQ_TARGETS=("${CONFIG_PKGS[@]}" "${EXTRA_PKGS[@]}" "${DROPPED_SPECS[@]}")
+((${#REQ_TARGETS[@]})) || die "no packages requested"
+
+# ---------------------------------------------------------------------------
+# 4. Generate Packages.gz from whatever is already in debs/, then apt update.
+# ---------------------------------------------------------------------------
+rebuild_index() {
+  (cd "$DEBS_DIR" && dpkg-scanpackages -m . /dev/null 2>/dev/null | gzip -9n > Packages.gz)
+  gzip -t "$DEBS_DIR/Packages.gz"
+}
+rebuild_index
+log "indexed $(find "$DEBS_DIR" -maxdepth 1 -name '*.deb' | wc -l) existing debs"
+
+log "updating temporary APT lists (noble, noble-updates, PPAs, jammy fallback)"
+apt-get update -qq
+
+# ---------------------------------------------------------------------------
+# 5. Download the dependency closure (download-only, no recommends).
+# ---------------------------------------------------------------------------
+log "resolving closure for: ${REQ_TARGETS[*]}"
+apt-get install -y --download-only --no-install-recommends "${REQ_TARGETS[@]}"
+
+# Copy downloaded debs into payload/debs (apt cache filenames use %3a for ':').
+# Ask apt for the exact install set against an empty cache dir so we only copy
+# packages belonging to this closure (not leftovers from other payload runs).
+EMPTY_ARCHIVES="$WORK_DIR/empty-archives"
+rm -rf -- "$EMPTY_ARCHIVES"
+mkdir -p "$EMPTY_ARCHIVES/partial"
+URIS_FILE="$WORK_DIR/uris.txt"
+apt-get install -y --no-install-recommends --print-uris \
+  -o "Dir::Cache::archives=$EMPTY_ARCHIVES" \
+  "${REQ_TARGETS[@]}" 2>/dev/null \
+  | awk 'substr($0,1,1) == "\x27" {print $2}' > "$URIS_FILE"
+(($(wc -l < "$URIS_FILE") > 0)) || die "apt-get --print-uris returned no package URIs"
+new_count=0
+while IFS= read -r fname; do
+  fname="$(basename -- "$fname")"
+  [[ -n "$fname" ]] || continue
+  cached="$APT_STATE/var/cache/apt/archives/$fname"
+  dest="$DEBS_DIR/$fname"
+  if [[ -f "$cached" ]]; then
+    if [[ -f "$dest" ]] && cmp -s -- "$cached" "$dest"; then
+      continue
+    fi
+    cp -f -- "$cached" "$dest"
+    new_count=$((new_count + 1))
+  elif [[ -f "$dest" ]]; then
+    continue
+  else
+    warn "closure deb missing from cache and payload: $fname"
+  fi
+done < "$URIS_FILE"
+log "payload/debs: $(find "$DEBS_DIR" -maxdepth 1 -name '*.deb' | wc -l) debs ($new_count updated this run)"
+
+# Rebuild repo index with all debs now present.
+rebuild_index
+log "wrote $DEBS_DIR/Packages.gz ($(gzip -dc "$DEBS_DIR/Packages.gz" | grep -c '^Package:') entries)"
+
+# ---------------------------------------------------------------------------
+# 6. Helper: download a URL to a path only if needed; update README.
+# ---------------------------------------------------------------------------
+sha256_of() { sha256sum -- "$1" | awk '{print $1}'; }
+
+download_file() {
+  local url="$1" dest="$2" name="$3"
+  log "downloading $name: $url"
+  local tmp="${dest}.part"
+  curl -fL --retry 3 --retry-delay 2 --connect-timeout 30 -o "$tmp" "$url" \
+    || { rm -f -- "$tmp"; die "download failed: $url"; }
+  mv -f -- "$tmp" "$dest"
+}
+
+# ---------------------------------------------------------------------------
+# 7. FreeCAD latest stable x86_64 AppImage.
+# ---------------------------------------------------------------------------
+fetch_freecad() {
+  local dir="$APPS_DIR/freecad" json="$WORK_DIR/freecad-release.json"
+  mkdir -p "$dir"
+  log "resolving latest stable FreeCAD release"
+  curl -fsSL --retry 3 --connect-timeout 30 -o "$json" "$FREECAD_API" \
+    || die "could not query FreeCAD GitHub releases"
+  local tag url asset_name
+  tag="$(python3 - "$json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(d["tag_name"])
+PY
+)"
+  # Prefer the asset that exactly matches the release tag.
+  url="$(python3 - "$json" "$tag" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); tag = sys.argv[2]
+assets = [a for a in d.get("assets", []) if a["name"].endswith("Linux-x86_64.AppImage")]
+exact = [a for a in assets if a["name"] == f"FreeCAD_{tag}-Linux-x86_64.AppImage"]
+pick = (exact or assets or [None])[0]
+if pick:
+    print(pick["browser_download_url"])
+PY
+)"
+  [[ -n "$url" ]] || die "no x86_64 AppImage asset in FreeCAD release $tag"
+  asset_name="$(basename -- "$url")"
+  local dest="$dir/$asset_name"
+
+  # Reuse an existing matching file if its sha256 is recorded in the README.
+  local old_sha=""
+  if [[ -f "$dir/README" ]]; then
+    old_sha="$(sed -n 's/^SHA256:[[:space:]]*//p' "$dir/README" | head -n 1)"
+    if [[ -f "$dest" && "$old_sha" == "$(sha256_of "$dest")" && "$(grep -c "^Asset: $asset_name\$" "$dir/README" || true)" == "1" ]]; then
+      log "FreeCAD $tag already downloaded"
+    else
+      download_file "$url" "$dest" "FreeCAD $tag"
+    fi
+  else
+    download_file "$url" "$dest" "FreeCAD $tag"
+  fi
+
+  # Remove older FreeCAD AppImages so the stick only holds the current one.
+  local f
+  for f in "$dir"/FreeCAD_*Linux-x86_64.AppImage; do
+    [[ -e "$f" ]] || continue
+    [[ "$(basename -- "$f")" == "$asset_name" ]] || rm -f -- "$f"
+  done
+
+  local sha size
+  sha="$(sha256_of "$dest")"
+  size="$(stat -c %s -- "$dest")"
+  cat > "$dir/README" <<EOF
+FreeCAD (latest stable x86_64 AppImage) — fetched by scripts/refresh-payload.sh
+Version: $tag
+Asset: $asset_name
+URL: $url
+Size: $size bytes
+SHA256: $sha
+Release API: $FREECAD_API
+Notes:
+  - Self-contained AppImage; provisioning copies it to /opt/freecad/ and
+    installs a launcher.
+  - Do not rely on the executable bit surviving FAT32; provision.sh runs chmod +x.
+EOF
+  log "FreeCAD $tag: $asset_name ($size bytes, sha256 $sha)"
+}
+
+# ---------------------------------------------------------------------------
+# 7b. PrusaSlicer 2.8.1 official AppImage (pinned release version_2.8.1).
+# ---------------------------------------------------------------------------
+fetch_prusaslicer() {
+  local dir="$APPS_DIR/prusaslicer" json="$WORK_DIR/prusa-release.json"
+  mkdir -p "$dir"
+  log "verifying PrusaSlicer $PRUSA_VERSION release asset via GitHub API"
+  curl -fsSL --retry 3 --connect-timeout 30 -o "$json" "$PRUSA_API" \
+    || die "could not query PrusaSlicer $PRUSA_VERSION GitHub release"
+  local tag url
+  tag="$(python3 - "$json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1])).get("tag_name", ""))
+PY
+)"
+  [[ "$tag" == "version_$PRUSA_VERSION" ]] \
+    || die "PrusaSlicer release tag mismatch: got '$tag', want 'version_$PRUSA_VERSION'"
+  url="$(python3 - "$json" "$PRUSA_ASSET" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); want = sys.argv[2]
+for a in d.get("assets", []):
+    if a["name"] == want:
+        print(a["browser_download_url"]); break
+PY
+)"
+  [[ -n "$url" ]] || die "PrusaSlicer asset not found in release: $PRUSA_ASSET"
+  local dest="$dir/$PRUSA_ASSET"
+
+  local old_sha=""
+  if [[ -f "$dir/README" ]]; then
+    old_sha="$(sed -n 's/^SHA256:[[:space:]]*//p' "$dir/README" | head -n 1)"
+    if [[ -f "$dest" && "$old_sha" == "$(sha256_of "$dest")" && "$(grep -c "^Asset: $PRUSA_ASSET\$" "$dir/README" || true)" == "1" ]]; then
+      log "PrusaSlicer $PRUSA_VERSION already downloaded"
+    else
+      download_file "$url" "$dest" "PrusaSlicer $PRUSA_VERSION"
+    fi
+  else
+    download_file "$url" "$dest" "PrusaSlicer $PRUSA_VERSION"
+  fi
+
+  local f
+  for f in "$dir"/PrusaSlicer-*.AppImage; do
+    [[ -e "$f" ]] || continue
+    [[ "$(basename -- "$f")" == "$PRUSA_ASSET" ]] || rm -f -- "$f"
+  done
+
+  local sha size
+  sha="$(sha256_of "$dest")"
+  size="$(stat -c %s -- "$dest")"
+  cat > "$dir/README" <<EOF
+PrusaSlicer $PRUSA_VERSION (official x86_64 AppImage, newer-distros GTK3 build)
+Version: $PRUSA_VERSION
+Asset: $PRUSA_ASSET
+URL: $url
+Release API: $PRUSA_API
+Size: $size bytes
+SHA256: $sha
+Notes:
+  - Pinned official PrusaSlicer $PRUSA_VERSION release AppImage (newer-distros build).
+  - Provisioning copies it to /opt/prusaslicer/ and installs launcher + .desktop entry.
+  - Do not rely on the executable bit surviving FAT32; provision.sh runs chmod +x.
+EOF
+  log "PrusaSlicer $PRUSA_VERSION: $PRUSA_ASSET ($size bytes, sha256 $sha)"
+}
+
+# ---------------------------------------------------------------------------
+# 8. Calibre official x86_64 tarball (offline installer).
+# ---------------------------------------------------------------------------
+fetch_calibre() {
+  local dir="$APPS_DIR/calibre"
+  mkdir -p "$dir"
+  log "resolving latest Calibre tarball"
+  local url
+  # Resolve only the first redirect: calibre-ebook.com/dist/linux-x86_64 points
+  # at the canonical GitHub release asset (following all redirects lands on a
+  # short-lived signed storage URL that is useless to record in the README).
+  url="$(curl -fsS --max-time 60 -o /dev/null -w '%{redirect_url}' "$CALIBRE_DIST_URL")" \
+    || die "could not resolve Calibre release URL"
+  if [[ "$url" != *.txz ]]; then
+    url="$(curl -fsSL --max-time 60 -o /dev/null -w '%{url_effective}' "$CALIBRE_DIST_URL")" \
+      || die "could not resolve Calibre release URL"
+  fi
+  [[ "$url" == *.txz ]] || die "unexpected Calibre URL (not .txz): $url"
+  local asset_name ver dest
+  asset_name="$(basename -- "$url")"
+  ver="$(printf '%s' "$asset_name" | sed -n 's/^calibre-\([^-]*\)-x86_64\.txz$/\1/p')"
+  [[ -n "$ver" ]] || die "could not parse Calibre version from $asset_name"
+  dest="$dir/$asset_name"
+
+  local old_sha=""
+  if [[ -f "$dir/README" ]]; then
+    old_sha="$(sed -n 's/^SHA256:[[:space:]]*//p' "$dir/README" | head -n 1)"
+    if [[ -f "$dest" && "$old_sha" == "$(sha256_of "$dest")" && "$(grep -c "^Asset: $asset_name\$" "$dir/README" || true)" == "1" ]]; then
+      log "Calibre $ver already downloaded"
+    else
+      download_file "$url" "$dest" "Calibre $ver"
+    fi
+  else
+    download_file "$url" "$dest" "Calibre $ver"
+  fi
+
+  local f
+  for f in "$dir"/calibre-*-x86_64.txz; do
+    [[ -e "$f" ]] || continue
+    [[ "$(basename -- "$f")" == "$asset_name" ]] || rm -f -- "$f"
+  done
+
+  local sha size
+  sha="$(sha256_of "$dest")"
+  size="$(stat -c %s -- "$dest")"
+  cat > "$dir/README" <<EOF
+Calibre (official x86_64 offline tarball) — fetched by scripts/refresh-payload.sh
+Version: $ver
+Asset: $asset_name
+URL: $url
+Resolved from: $CALIBRE_DIST_URL
+Size: $size bytes
+SHA256: $sha
+Notes:
+  - Official calibre portable tarball; provisioning extracts it to /opt/calibre
+    and runs calibre_postinstall from there.
+  - Do not rely on stored executable bits on FAT32; provision.sh extracts and fixes modes.
+EOF
+  log "Calibre $ver: $asset_name ($size bytes, sha256 $sha)"
+}
+
+# ---------------------------------------------------------------------------
+# 9. Verdad AppImage zip.
+# ---------------------------------------------------------------------------
+fetch_verdad() {
+  local dir="$APPS_DIR/verdad" unpack="$WORK_DIR/verdad-zip"
+  [[ -f "$VERDAD_ZIP" ]] || die "Verdad zip not found: $VERDAD_ZIP (set VERDAD_ZIP=/path/to/verdad-linux-x86_64.zip or place it in assets/)"
+  rm -rf -- "$unpack"
+  mkdir -p "$dir" "$unpack"
+  unzip -o -q "$VERDAD_ZIP" -d "$unpack"
+
+  local appimage
+  appimage="$(find "$unpack" -maxdepth 1 -type f -name 'verdad-*-Linux-x86_64.AppImage' | sort | head -n 1)"
+  [[ -n "$appimage" ]] || die "expected a verdad-*-Linux-x86_64.AppImage inside $VERDAD_ZIP"
+
+  # Remove older Verdad AppImages so the stick holds only the current one.
+  local f
+  for f in "$dir"/verdad-*-Linux-x86_64.AppImage; do
+    [[ -e "$f" ]] || continue
+    [[ "$(basename -- "$f")" == "$(basename -- "$appimage")" ]] || rm -f -- "$f"
+  done
+  cp -f -- "$appimage" "$dir/"
+
+  local ver zip_sha app_sha
+  ver="$(basename -- "$appimage" | sed -n 's/^verdad-\([^-]*\)-Linux-x86_64\.AppImage$/\1/p')"
+  zip_sha="$(sha256_of "$VERDAD_ZIP")"
+  app_sha="$(sha256_of "$dir/$(basename -- "$appimage")")"
+  cat > "$dir/README" <<EOF
+Verdad $ver (Linux x86_64 AppImage) — unpacked by scripts/refresh-payload.sh
+Source zip: $(basename -- "$VERDAD_ZIP")
+Source zip SHA256: $zip_sha
+AppImage: $(basename -- "$appimage")
+AppImage SHA256: $app_sha
+
+Notes:
+  - Self-contained AppImage (bundles SWORD and its ICU libraries); provisioning
+    copies it to /opt/verdad/verdad.AppImage and installs /usr/local/bin/verdad
+    plus a .desktop entry.
+  - User SWORD data (optional) comes from MINT_DATA/files/.sword -> /home/<user>/.sword.
+EOF
+  log "Verdad $ver staged: $(basename -- "$appimage") ($app_sha)"
+}
+
+# ---------------------------------------------------------------------------
+# 10. Mirror ~/.sword to payload/files/.sword.
+# ---------------------------------------------------------------------------
+sync_sword() {
+  if [[ ! -d "$SWORD_SRC" ]] || [[ -z "$(find "$SWORD_SRC" -type f -print -quit 2>/dev/null)" ]]; then
+    log "no SWORD user data at $SWORD_SRC; skipping files/.sword"
+    return 0
+  fi
+  mkdir -p "$FILES_DIR/.sword"
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete "$SWORD_SRC/" "$FILES_DIR/.sword/"
+  else
+    cp -a -- "$SWORD_SRC/." "$FILES_DIR/.sword/"
+  fi
+  log "mirrored $SWORD_SRC -> payload/files/.sword ($(find "$FILES_DIR/.sword" -type f | wc -l) files, $(du -sh "$FILES_DIR/.sword" | awk '{print $1}'))"
+}
+
+if ((SKIP_APPS == 0)); then
+  fetch_freecad
+  fetch_prusaslicer
+  fetch_calibre
+  fetch_verdad
+else
+  log "skipping app downloads (--skip-apps)"
+fi
+if ((SKIP_FILES == 0)); then
+  sync_sword
+else
+  log "skipping ~/.sword copy (--skip-files)"
+fi
+
+# ---------------------------------------------------------------------------
+# 11. Summary.
+# ---------------------------------------------------------------------------
+log "done. payload: $PAYLOAD_DIR"
+log "  debs:  $(find "$DEBS_DIR" -maxdepth 1 -name '*.deb' | wc -l) files, $(du -sh "$DEBS_DIR" | awk '{print $1}')"
+log "  apps:  $(du -sh "$APPS_DIR" | awk '{print $1}')"
+log "  files: $(du -sh "$FILES_DIR" | awk '{print $1}')"

@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Remaster the stock Linux Mint 22.3 Cinnamon ISO with preseed files and
+# automatic-install boot entries. Does NOT modify squashfs, vmlinuz or initrd.
+# Usage:
+#   STOCK_ISO=/path/to/linuxmint-22.3-cinnamon-64bit.iso scripts/build-iso.sh
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+STOCK_ISO="${STOCK_ISO:-$PROJECT_DIR/linuxmint-22.3-cinnamon-64bit.iso}"
+PRESEED_DIR="${PRESEED_DIR:-$PROJECT_DIR/preseed}"
+OUT_ISO="${OUT_ISO:-$PROJECT_DIR/out/linuxmint-22.3-autoinstall.iso}"
+
+AUTO_LABEL="Automatic Linux Mint 22.3 install"
+BOOT_UUID=""
+VOLID="Linux Mint 22.3 Cinnamon 64-bit"
+TIMEOUT_SECS=5
+TIMEOUT_TENTHS=50
+
+die() { echo "build-iso: ERROR: $*" >&2; exit 1; }
+info() { echo "build-iso: $*"; }
+
+[ -f "$STOCK_ISO" ] || die "stock ISO not found: $STOCK_ISO (set STOCK_ISO=/path/to/linuxmint-22.3-cinnamon-64bit.iso)"
+command -v xorriso >/dev/null 2>&1 || die "xorriso is required"
+command -v python3 >/dev/null 2>&1 || die "python3 is required"
+
+mkdir -p "$(dirname "$OUT_ISO")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mint-build-iso.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+# ---------------------------------------------------------------------------
+# 1. Extract stock boot configuration files.
+# ---------------------------------------------------------------------------
+info "Extracting boot configuration from stock ISO"
+xorriso -indev "$STOCK_ISO" -osirrox on \
+    -extract /boot/grub/grub.cfg "$WORK/grub.cfg" \
+    -extract /isolinux/live.cfg "$WORK/live.cfg" \
+    -extract /isolinux/isolinux.cfg "$WORK/isolinux.cfg" \
+    >/dev/null 2>&1 || die "failed to extract boot configs from $STOCK_ISO"
+chmod u+w "$WORK/grub.cfg" "$WORK/live.cfg" "$WORK/isolinux.cfg"
+
+# Read the casper boot UUID from the stock boot configs instead of pinning it.
+BOOT_UUID="$(grep -Eoh 'uuid=[0-9a-fA-F-]+' "$WORK/grub.cfg" "$WORK/live.cfg" \
+    | head -n 1 | cut -d= -f2 || true)"
+[ -n "$BOOT_UUID" ] || die "could not determine boot uuid from stock ISO boot configs"
+
+# ---------------------------------------------------------------------------
+# 2. Edit GRUB (UEFI) and ISOLINUX (BIOS) configs.
+#    - New automatic-install entry is first and default.
+#    - Timeout ~5 s.
+#    - All stock entries retained below it.
+# ---------------------------------------------------------------------------
+info "Patching GRUB and ISOLINUX boot entries"
+python3 - "$WORK/grub.cfg" "$WORK/live.cfg" "$WORK/isolinux.cfg" \
+    "$AUTO_LABEL" "$BOOT_UUID" "$TIMEOUT_SECS" "$TIMEOUT_TENTHS" <<'PY'
+import re
+import sys
+
+grub_path, live_path, isolinux_path, auto_label, boot_uuid, timeout_secs, timeout_tenths = sys.argv[1:8]
+
+grub_linux_args = (
+    "boot=casper automatic-ubiquity file=/cdrom/preseed/mint.seed "
+    f"uuid={boot_uuid} username=mint hostname=mint "
+    "iso-scan/filename=${iso_path} quiet splash noprompt --"
+)
+iso_append_args = (
+    "boot=casper automatic-ubiquity file=/cdrom/preseed/mint.seed "
+    f"initrd=/casper/initrd.lz uuid={boot_uuid} username=mint hostname=mint "
+    "quiet splash noprompt --"
+)
+
+# --- grub.cfg ---
+with open(grub_path, "r", encoding="utf-8") as f:
+    grub = f.read()
+
+if auto_label in grub:
+    raise SystemExit("grub.cfg already contains the automatic entry; refusing to duplicate")
+
+grub_header = (
+    f"set default=0\n"
+    f"set timeout={timeout_secs}\n\n"
+    f'menuentry "{auto_label}" --class linuxmint {{\n'
+    f"\tset gfxpayload=keep\n"
+    f"\tlinux\t/casper/vmlinuz  {grub_linux_args}\n"
+    f"\tinitrd\t/casper/initrd.lz\n"
+    f"}}\n\n"
+)
+grub_header = grub_header.replace("${iso_path}", "${iso_path}")
+with open(grub_path, "w", encoding="utf-8") as f:
+    f.write(grub_header + grub)
+
+# --- live.cfg ---
+with open(live_path, "r", encoding="utf-8") as f:
+    live = f.read()
+
+if auto_label in live:
+    raise SystemExit("live.cfg already contains the automatic entry; refusing to duplicate")
+
+# Set timeout to ~5 seconds (syslinux timeout is in tenths of a second).
+if re.search(r"(?m)^\s*timeout\s+\d+\s*$", live):
+    live = re.sub(r"(?m)^\s*timeout\s+\d+\s*$", f"timeout {timeout_tenths}", live, count=1)
+else:
+    live = f"timeout {timeout_tenths}\n" + live
+
+# Only one entry may carry "menu default": strip the stock default first.
+live = re.sub(r"(?m)^[ \t]*menu default[ \t]*\r?\n", "", live)
+
+live_entry = (
+    "label autoinstall\n"
+    f"\tmenu label {auto_label}\n"
+    "\tmenu default\n"
+    "\tkernel /casper/vmlinuz\n"
+    f"\tappend {iso_append_args}\n\n"
+)
+
+# Insert the automatic entry before the first stock label (label live).
+m = re.search(r"(?m)^label\s+\S+", live)
+if not m:
+    raise SystemExit("could not find any label in live.cfg to insert before")
+live = live[:m.start()] + live_entry + live[m.start():]
+
+with open(live_path, "w", encoding="utf-8") as f:
+    f.write(live)
+
+# --- isolinux.cfg: keep vesamenu, explicitly select autoinstall menu ---
+with open(isolinux_path, "r", encoding="utf-8") as f:
+    isolinux = f.read()
+if not re.search(r"(?m)^\s*default\s+vesamenu\.c32\s*$", isolinux):
+    isolinux = "default vesamenu.c32\n" + isolinux
+# Timeout is read from live.cfg (included here); add an explicit one for clarity
+# only if not present anywhere.
+if not re.search(r"(?m)^\s*timeout\s+\d+\s*$", isolinux):
+    # live.cfg has the timeout; nothing else needed, but note it as a comment.
+    pass
+with open(isolinux_path, "w", encoding="utf-8") as f:
+    f.write(isolinux)
+PY
+
+# ---------------------------------------------------------------------------
+# 3. Prepare preseed overlay (whatever files exist; preseed/ is read-only input).
+# ---------------------------------------------------------------------------
+map_args=()
+PRESEED_FILE_LIST="$WORK/preseed-files.list"
+: > "$PRESEED_FILE_LIST"
+if [ -d "$PRESEED_DIR" ] && [ -n "$(find "$PRESEED_DIR" -mindepth 1 -type f -print -quit 2>/dev/null)" ]; then
+    info "Overlaying preseed files from $PRESEED_DIR:"
+    (cd "$PRESEED_DIR" && find . -type f -printf '%P\n' | sort) | tee "$PRESEED_FILE_LIST" | sed 's/^/  \/preseed\//'
+    # Copy into a staging directory so the ISO tree gets a clean /preseed path.
+    mkdir -p "$WORK/preseed"
+    (cd "$PRESEED_DIR" && find . -mindepth 1 -maxdepth 1 -exec cp -a {} "$WORK/preseed/" \;)
+    map_args=(-map "$WORK/preseed" /preseed)
+else
+    info "WARNING: no files in $PRESEED_DIR; building ISO without /preseed contents"
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Build remastered ISO, replaying El Torito + isohybrid boot metadata.
+# ---------------------------------------------------------------------------
+info "Writing $OUT_ISO"
+rm -f "$OUT_ISO"
+xorriso \
+    -indev "$STOCK_ISO" \
+    -outdev "$OUT_ISO" \
+    -volid "$VOLID" \
+    -map "$WORK/grub.cfg" /boot/grub/grub.cfg \
+    -map "$WORK/live.cfg" /isolinux/live.cfg \
+    "${map_args[@]}" \
+    -assess_indev_features replay \
+    -boot_image any replay \
+    -commit \
+    >"$WORK/xorriso-build.log" 2>&1 || { cat "$WORK/xorriso-build.log" >&2; die "xorriso build failed"; }
+
+[ -s "$OUT_ISO" ] || die "output ISO was not created"
+
+# ---------------------------------------------------------------------------
+# 5. Verify ISO: El Torito BIOS+UEFI, hybrid MBR/GPT, preseed files, entries.
+# ---------------------------------------------------------------------------
+info "Verifying output ISO"
+TORITO_REPORT="$(xorriso -indev "$OUT_ISO" -report_el_torito plain 2>/dev/null || true)"
+SYSAREA_REPORT="$(xorriso -indev "$OUT_ISO" -report_system_area plain 2>/dev/null || true)"
+
+echo "$TORITO_REPORT" | grep -Eq '^El Torito boot img *: *[0-9]+ +BIOS +y' \
+    || { echo "$TORITO_REPORT" >&2; die "El Torito BIOS boot image missing"; }
+echo "$TORITO_REPORT" | grep -Eq '^El Torito boot img *: *[0-9]+ +UEFI +y' \
+    || { echo "$TORITO_REPORT" >&2; die "El Torito UEFI boot image missing"; }
+echo "$TORITO_REPORT" | grep -q '/isolinux/isolinux.bin' \
+    || { echo "$TORITO_REPORT" >&2; die "isolinux boot path missing"; }
+echo "$TORITO_REPORT" | grep -q '/boot/grub/efi.img' \
+    || { echo "$TORITO_REPORT" >&2; die "GRUB EFI boot path missing"; }
+echo "$SYSAREA_REPORT" | grep -q 'MBR partition' \
+    || { echo "$SYSAREA_REPORT" >&2; die "hybrid MBR partition table missing"; }
+
+info "El Torito + system area:"
+echo "$TORITO_REPORT" | grep -E '^El Torito (boot img|img path)' | sed 's/^/  /'
+echo "$SYSAREA_REPORT" | grep -E '^(System area summary|MBR partition  |MBR partition :)' | sed 's/^/  /'
+
+# Verify extracted boot configs contain the auto entry plus stock entries.
+mkdir -p "$WORK/verify-configs"
+xorriso -indev "$OUT_ISO" -osirrox on \
+    -extract /boot/grub/grub.cfg "$WORK/verify-configs/grub.cfg" \
+    -extract /isolinux/live.cfg "$WORK/verify-configs/live.cfg" \
+    >/dev/null 2>&1 || die "failed to re-extract boot configs from output ISO"
+grep -q "$AUTO_LABEL" "$WORK/verify-configs/grub.cfg" || die "auto entry missing from ISO grub.cfg"
+grep -q "$AUTO_LABEL" "$WORK/verify-configs/live.cfg" || die "auto entry missing from ISO live.cfg"
+grep -q "Start Linux Mint 22.3 Cinnamon 64-bit" "$WORK/verify-configs/grub.cfg" || die "stock GRUB entry missing"
+grep -q "label live" "$WORK/verify-configs/live.cfg" || die "stock ISOLINUX entry missing"
+grep -q "file=/cdrom/preseed/mint.seed" "$WORK/verify-configs/grub.cfg" || die "seed arg missing from grub.cfg"
+grep -q "file=/cdrom/preseed/mint.seed" "$WORK/verify-configs/live.cfg" || die "seed arg missing from live.cfg"
+
+# Verify every source preseed file is present in the ISO with identical content.
+if [ -s "$PRESEED_FILE_LIST" ]; then
+    mkdir -p "$WORK/verify-preseed"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        mkdir -p "$WORK/verify-preseed/$(dirname "$rel")"
+        xorriso -indev "$OUT_ISO" -osirrox on \
+            -extract "/preseed/$rel" "$WORK/verify-preseed/$rel" >/dev/null 2>&1 \
+            || die "/preseed/$rel missing from output ISO"
+        cmp -s "$PRESEED_DIR/$rel" "$WORK/verify-preseed/$rel" \
+            || die "/preseed/$rel content differs in output ISO"
+        info "  verified /preseed/$rel"
+    done < "$PRESEED_FILE_LIST"
+else
+    info "  no preseed files to verify"
+fi
+
+SIZE_BYTES="$(stat -c %s "$OUT_ISO")"
+SIZE_SECTORS=$(( (SIZE_BYTES + 511) / 512 ))
+info "Done: $OUT_ISO"
+info "  size: $SIZE_BYTES bytes ($SIZE_SECTORS sectors)"
+info "  sha256: $(sha256sum "$OUT_ISO" | awk '{print $1}')"

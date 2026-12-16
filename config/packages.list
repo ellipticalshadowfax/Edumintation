@@ -1,0 +1,30 @@
+# Mint 22.3 autoinstall payload configuration.
+#
+# Package names (one per line, used by scripts/refresh-payload.sh to build the
+# offline APT repo in payload/debs/ and by preseed/provision.sh to install on
+# the target).
+inkscape
+libreoffice
+libreoffice-gtk3
+libreoffice-gnome
+klavaro
+mc
+dict
+dictd
+dict-gcide
+goldendict-ng
+goldendict-wordnet
+gimp
+network-manager-openvpn
+network-manager-openvpn-gnome
+recoll
+
+# APT sources used only to resolve/download the payload on the online build
+# host. All are marked [trusted=yes] so no keyrings are needed. Pinning for
+# jammy is set by scripts/refresh-payload.sh (jammy only supplies packages not
+# available in noble).
+deb [trusted=yes arch=amd64] http://archive.ubuntu.com/ubuntu noble main universe
+deb [trusted=yes arch=amd64] http://archive.ubuntu.com/ubuntu noble-updates main universe
+deb [trusted=yes arch=amd64] https://ppa.launchpadcontent.net/inkscape.dev/stable/ubuntu noble main
+deb [trusted=yes arch=amd64] https://ppa.launchpadcontent.net/libreoffice/ppa/ubuntu noble main
+deb [trusted=yes arch=amd64] http://archive.ubuntu.com/ubuntu jammy main universe

@@ -1,0 +1,10 @@
+# Build artifacts and local payload data (never commit large binaries)
+/out/
+/payload/
+/staging
+/scratch/
+/assets/*.zip
+/.superpowers/
+*.iso
+*.deb
+.DS_Store

@@ -1,0 +1,56 @@
+# Linux Mint 22.3 unattended install preseed (Ubiquity 24.04.3+mint19)
+# Loaded at boot by /scripts/casper-bottom/24preseed via file=/cdrom/preseed/mint.seed.
+# Per-machine answers (target disk, hostname, user, secret) are written by
+# preinstall.sh from partman/early_command; the placeholders below are replaced there.
+
+# Locale, keyboard, timezone (offline install: do not attempt NTP/GeoIP)
+d-i debian-installer/locale string en_US
+d-i console-setup/ask_detect boolean false
+d-i keyboard-configuration/layoutcode string us
+d-i keyboard-configuration/xkb-keymap select us
+d-i clock-setup/utc boolean true
+d-i clock-setup/ntp boolean false
+d-i time/zone string America/Chicago
+
+# Mint installer extras / bypass "Multimedia codecs" prompt
+d-i apt-setup/extras boolean true
+ubiquity ubiquity/use_nonfree boolean true
+
+# Disk chooser, erase confirmation, NIC driver warning and user form run before
+# partman auto-partitioning. preinstall.sh writes partman-auto/disk and
+# grub-installer/bootdev plus the passwd/netcfg answers via debconf.
+d-i partman/early_command string /cdrom/preseed/preinstall.sh
+
+# Wipe existing RAID/LVM metadata and auto-partition the selected disk (atomic recipe)
+d-i partman-md/device_remove_md boolean true
+d-i partman-lvm/device_remove_lvm boolean true
+d-i partman-lvm/confirm boolean true
+d-i partman-lvm/confirm_nooverwrite boolean true
+d-i partman-auto/method string regular
+d-i partman-auto/choose_recipe select atomic
+d-i partman-partitioning/confirm_write_new_label boolean true
+d-i partman/choose_partition select finish
+d-i partman/confirm_nooverwrite boolean true
+d-i partman/confirm boolean true
+d-i partman-md/confirm boolean true
+
+# Placeholders: overwritten by preinstall.sh. Invalid values are intentional so
+# that if preinstall.sh fails to run, Ubiquity cannot silently auto-pick a disk
+# or create an account with a known placeholder secret.
+d-i partman-auto/disk string __preinstall_required__
+d-i grub-installer/bootdev string __preinstall_required__
+d-i passwd/user-fullname string __preinstall_required__
+d-i passwd/username string __preinstall_required__
+d-i passwd/user-password string __preinstall_required__
+d-i passwd/user-password-again string __preinstall_required__
+d-i user-setup/allow-password-weak boolean true
+d-i user-setup/allow-password-empty boolean false
+d-i passwd/auto-login boolean false
+d-i netcfg/get_hostname string __preinstall_required__
+d-i netcfg/get_domain string
+
+# Offline post-install provisioning runs after installation; reboot happens only
+# after provision.sh returns success.
+ubiquity ubiquity/success_command string /cdrom/preseed/provision.sh
+d-i ubiquity/summary note
+ubiquity ubiquity/reboot boolean true
