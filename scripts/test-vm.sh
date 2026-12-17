@@ -5,7 +5,10 @@
 # payload/ (or dummy dirs if payload is not ready), boots the ISO with
 # -nic none in BIOS or UEFI mode, and provides monitor helpers:
 #   start | stop | status | screenshot [file] | key <combo>... | type <text>
-#   hmp <cmd> | qmp <json> | check-installed <qcow2> | clean
+#   hmp <cmd> | qmp <json> | check-installed <qcow2> | boot-installed | clean
+#
+# Destructive actions (--fresh and clean) print what will be deleted and prompt
+# before deleting; non-interactive runs require --yes.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,6 +19,7 @@ ACTION=""
 POSITIONAL=()
 MODE="${MODE:-bios}"
 NAME="${NAME:-}"
+NAME_FLAG=0
 WORK="${WORK:-}"
 ISO="${ISO:-$PROJECT_DIR/out/linuxmint-22.3-autoinstall.iso}"
 PAYLOAD="${PAYLOAD:-$PROJECT_DIR/payload}"
@@ -26,6 +30,7 @@ SMP="${SMP:-2}"
 DATA_SIZE="${DATA_SIZE:-512M}"
 FRESH=0
 HOLD_MS="${HOLD_MS:-100}"
+YES=0
 BOOT_INSTALLED=0
 QMP_SOCK=""
 HMP_SOCK=""
@@ -34,6 +39,14 @@ die() { echo "test-vm: ERROR: $*" >&2; exit 1; }
 info() { echo "test-vm: $*"; }
 
 usage() {
+    local work_default="$WORK"
+    if [ -z "$work_default" ]; then
+        if [ -n "$NAME" ]; then
+            work_default="$SCRATCH/mint-vm-$NAME"
+        else
+            work_default="$SCRATCH/mint-vm-$MODE"
+        fi
+    fi
     cat <<EOF
 Usage: $(basename "$0") <action> [options] [args]
 
@@ -46,24 +59,28 @@ Actions:
   type <text>           Type ASCII text (sendkey mapping for letters/digits)
   hmp <command>         Send a raw HMP monitor command
   qmp <json>            Send a QMP command (e.g. '{"execute":"query-status"}')
-  clean                 Stop the VM and delete its work directory
+  clean                 Stop the VM and delete its work directory (confirmation
+                        required; --yes for non-interactive use)
   check-installed DISK  Try to inspect an installed qcow2 via guestfish (may be
                         blocked if host /boot/vmlinuz is unreadable)
   boot-installed        Boot target1.qcow2 directly (no ISO) for visual checks
 
 Options:
-  --mode bios|uefi      Firmware mode (default: bios)
+  --mode bios|uefi      Firmware mode (default: $MODE)
   --iso PATH            Remastered ISO (default: $ISO)
   --payload DIR         Payload directory to copy into MINT_DATA (default: $PAYLOAD)
-  --work DIR            Work directory (default: $SCRATCH/mint-vm-<mode>)
+  --work DIR            Work directory (default: $work_default)
   --name NAME           Use work dir $SCRATCH/mint-vm-<NAME> (instead of --mode)
-  --targets N           Number of qcow2 target disks to create (default: 1)
-  --target-size SIZE    Virtual size per target disk (default: 40G)
-  --mem MB              RAM in MiB (default: 4096)
-  --smp N               vCPUs (default: 2)
-  --data-size SIZE      MINT_DATA image size (default: 512M)
+  --targets N           Number of qcow2 target disks to create (default: $TARGETS)
+  --target-size SIZE    Virtual size per target disk (default: $TARGET_SIZE)
+  --mem MB              RAM in MiB (default: $MEM)
+  --smp N               vCPUs (default: $SMP)
+  --data-size SIZE      MINT_DATA image size (default: $DATA_SIZE)
   --fresh               Recreate target disks and MINT_DATA image on start
-  --hold-ms N           Key hold time for sendkey (default: 100)
+                        (prints what will be deleted; prompts unless --yes)
+  --hold-ms N           Key hold time for sendkey (default: $HOLD_MS)
+  --yes, -y             Skip confirmation prompts for --fresh and clean
+                        (required when stdin is not a TTY)
   -h, --help            Show this help
 
 Examples:
@@ -75,37 +92,67 @@ Examples:
 EOF
 }
 
+die_usage() {
+    echo "test-vm: ERROR: $*" >&2
+    usage >&2
+    exit 2
+}
+
+confirm() {
+    local prompt="$1" reply=""
+    if [ "$YES" -eq 1 ]; then
+        return 0
+    fi
+    if [ -t 0 ]; then
+        printf 'test-vm: %s [y/N] ' "$prompt" >&2
+        read -r reply || reply=""
+        case "$reply" in
+            y|Y|yes|YES) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    die "stdin is not a TTY; re-run with --yes to confirm: $prompt"
+}
+
 # ---------------------------------------------------------------------------
 # Parse arguments. Options may appear before or after the action.
 # ---------------------------------------------------------------------------
+need_value() {
+    local opt="$1" count="$2" val="${3:-}"
+    if [ "$count" -lt 2 ] || [ -z "$val" ] || [ "${val#-}" != "$val" ]; then
+        die_usage "option $opt requires a value (got: ${val:-<missing>})"
+    fi
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --mode)        MODE="${2:-}"; shift 2 ;;
+        --mode)        need_value "$1" "$#" "${2:-}"; MODE="$2"; shift 2 ;;
         --mode=*)      MODE="${1#*=}"; shift ;;
-        --iso)         ISO="${2:-}"; shift 2 ;;
+        --iso)         need_value "$1" "$#" "${2:-}"; ISO="$2"; shift 2 ;;
         --iso=*)       ISO="${1#*=}"; shift ;;
-        --payload)     PAYLOAD="${2:-}"; shift 2 ;;
+        --payload)     need_value "$1" "$#" "${2:-}"; PAYLOAD="$2"; shift 2 ;;
         --payload=*)   PAYLOAD="${1#*=}"; shift ;;
-        --work)        WORK="${2:-}"; shift 2 ;;
+        --work)        need_value "$1" "$#" "${2:-}"; WORK="$2"; shift 2 ;;
         --work=*)      WORK="${1#*=}"; shift ;;
-        --name)        NAME="${2:-}"; shift 2 ;;
-        --name=*)      NAME="${1#*=}"; shift ;;
-        --targets)     TARGETS="${2:-}"; shift 2 ;;
+        --name)        need_value "$1" "$#" "${2:-}"; NAME="$2"; NAME_FLAG=1; shift 2 ;;
+        --name=*)      NAME="${1#*=}"; NAME_FLAG=1; shift ;;
+        --targets)     need_value "$1" "$#" "${2:-}"; TARGETS="$2"; shift 2 ;;
         --targets=*)   TARGETS="${1#*=}"; shift ;;
-        --target-size) TARGET_SIZE="${2:-}"; shift 2 ;;
+        --target-size) need_value "$1" "$#" "${2:-}"; TARGET_SIZE="$2"; shift 2 ;;
         --target-size=*) TARGET_SIZE="${1#*=}"; shift ;;
-        --mem)         MEM="${2:-}"; shift 2 ;;
+        --mem)         need_value "$1" "$#" "${2:-}"; MEM="$2"; shift 2 ;;
         --mem=*)       MEM="${1#*=}"; shift ;;
-        --smp)         SMP="${2:-}"; shift 2 ;;
+        --smp)         need_value "$1" "$#" "${2:-}"; SMP="$2"; shift 2 ;;
         --smp=*)       SMP="${1#*=}"; shift ;;
-        --data-size)   DATA_SIZE="${2:-}"; shift 2 ;;
+        --data-size)   need_value "$1" "$#" "${2:-}"; DATA_SIZE="$2"; shift 2 ;;
         --data-size=*) DATA_SIZE="${1#*=}"; shift ;;
-        --hold-ms)     HOLD_MS="${2:-}"; shift 2 ;;
+        --hold-ms)     need_value "$1" "$#" "${2:-}"; HOLD_MS="$2"; shift 2 ;;
         --hold-ms=*)   HOLD_MS="${1#*=}"; shift ;;
         --fresh)       FRESH=1; shift ;;
+        --yes|-y)      YES=1; shift ;;
         -h|--help)     usage; exit 0 ;;
         --)            shift; while [ "$#" -gt 0 ]; do POSITIONAL+=("$1"); shift; done ;;
-        -*)            die "unknown option: $1 (try --help)" ;;
+        -*)            die_usage "unknown option: $1 (try --help)" ;;
         *)
             if [ -z "$ACTION" ]; then
                 ACTION="$1"
@@ -119,8 +166,36 @@ done
 ACTION="${ACTION:-help}"
 case "$MODE" in
     bios|uefi) ;;
-    *) die "--mode must be bios or uefi (got: $MODE)" ;;
+    *) die_usage "--mode must be bios or uefi (got: $MODE)" ;;
 esac
+
+if [ "$NAME_FLAG" -eq 1 ] && [ -z "$NAME" ]; then
+    die_usage "--name must not be empty"
+fi
+case "$NAME" in
+    */*|*..*) die_usage "--name must not contain '/' or '..': $NAME" ;;
+esac
+
+is_pos_int() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -gt 0 ]
+}
+
+is_pos_size() {
+    local s="${1//[[:space:]]/}"
+    s="${s,,}"
+    [[ "$s" =~ ^([0-9]+(\.[0-9]+)?)([kmgt]?i?b?)$ ]] || return 1
+    awk -v n="${BASH_REMATCH[1]}" 'BEGIN { exit (n + 0 > 0) ? 0 : 1 }'
+}
+
+is_pos_int "$TARGETS" || die_usage "--targets must be a positive integer (got: $TARGETS)"
+is_pos_int "$MEM" || die_usage "--mem must be a positive integer (got: $MEM)"
+is_pos_int "$SMP" || die_usage "--smp must be a positive integer (got: $SMP)"
+is_pos_int "$HOLD_MS" || die_usage "--hold-ms must be a positive integer (got: $HOLD_MS)"
+is_pos_size "$TARGET_SIZE" || die_usage "--target-size must be a positive size (got: $TARGET_SIZE)"
+is_pos_size "$DATA_SIZE" || die_usage "--data-size must be a positive size (got: $DATA_SIZE)"
 
 if [ -z "$WORK" ]; then
     if [ -n "$NAME" ]; then
@@ -132,6 +207,21 @@ fi
 QMP_SOCK="$WORK/qmp.sock"
 HMP_SOCK="$WORK/hmp.sock"
 
+validate_sock_path() {
+    local p="$1" len
+    len=${#p}
+    case "$p" in
+        *,*) die "socket path must not contain commas: $p (choose a different --work/SCRATCH path)" ;;
+    esac
+    if [ "$len" -ge 100 ]; then
+        die "socket path is too long ($len bytes, limit <100): $p (choose a shorter --work/SCRATCH path)"
+    fi
+}
+if [ "$ACTION" != "help" ]; then
+    validate_sock_path "$QMP_SOCK"
+    validate_sock_path "$HMP_SOCK"
+fi
+
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
@@ -141,17 +231,68 @@ require_tools() {
     done
 }
 
+pid_is_qemu() {
+    local pid="${1:-}"
+    [ -n "$pid" ] || return 1
+    case "$pid" in
+        *[!0-9]*) return 1 ;;
+    esac
+    [ -d "/proc/$pid" ] || return 1
+    local comm=""
+    comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
+    case "$comm" in
+        qemu-system-*|qemu-kvm) return 0 ;;
+    esac
+    local cmdline=""
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+    case "$cmdline" in
+        *qemu-system*) return 0 ;;
+    esac
+    return 1
+}
+
 vm_pid() {
     local pidf="$WORK/qemu.pid"
     if [ -f "$pidf" ]; then
         local pid
         pid="$(cat "$pidf" 2>/dev/null || true)"
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && pid_is_qemu "$pid"; then
             echo "$pid"
             return 0
         fi
     fi
     return 1
+}
+
+STARTED_PID=""
+cleanup_started_vm() {
+    local p pidlist=() alive _
+    [ -n "${STARTED_PID:-}" ] && pidlist+=("$STARTED_PID")
+    if [ -s "$WORK/qemu.pid" ]; then
+        p="$(cat "$WORK/qemu.pid" 2>/dev/null || true)"
+        [ -n "$p" ] && pidlist+=("$p")
+    fi
+    if [ "${#pidlist[@]}" -gt 0 ]; then
+        for p in "${pidlist[@]}"; do
+            if pid_is_qemu "$p"; then
+                kill "$p" 2>/dev/null || true
+            fi
+        done
+        for _ in $(seq 1 20); do
+            alive=0
+            for p in "${pidlist[@]}"; do
+                if pid_is_qemu "$p"; then alive=1; fi
+            done
+            [ "$alive" -eq 0 ] && break
+            sleep 0.1
+        done
+        for p in "${pidlist[@]}"; do
+            if pid_is_qemu "$p"; then
+                kill -9 "$p" 2>/dev/null || true
+            fi
+        done
+    fi
+    rm -f "$WORK/qemu.pid" "$QMP_SOCK" "$HMP_SOCK" 2>/dev/null || true
 }
 
 hmp_send() {
@@ -203,7 +344,7 @@ def read_message():
     while True:
         line = f.readline()
         if not line:
-            raise SystemExit("QMP connection closed")
+            raise SystemExit("test-vm: ERROR: QMP connection closed")
         msg = json.loads(line.decode())
         if "event" in msg:
             continue
@@ -226,23 +367,38 @@ PY
 # ---------------------------------------------------------------------------
 # Build the FAT32 MINT_DATA image from payload/ without mounting.
 # ---------------------------------------------------------------------------
+parse_size_kb() {
+    local s="$1"
+    s="${s//[[:space:]]/}"
+    s="${s,,}"
+    if [[ ! "$s" =~ ^([0-9]+(\.[0-9]+)?)([kmgt]?i?b?)$ ]]; then
+        return 1
+    fi
+    local num="${BASH_REMATCH[1]}"
+    local suffix="${BASH_REMATCH[3]}"
+    case "$suffix" in
+        ""|b)     awk -v n="$num" 'BEGIN { printf "%d\n", int(n / 1024) }' ;;
+        k|kb|kib) awk -v n="$num" 'BEGIN { printf "%d\n", int(n) }' ;;
+        m|mb|mib) awk -v n="$num" 'BEGIN { printf "%d\n", int(n * 1024) }' ;;
+        g|gb|gib) awk -v n="$num" 'BEGIN { printf "%d\n", int(n * 1024 * 1024) }' ;;
+        t|tb|tib) awk -v n="$num" 'BEGIN { printf "%d\n", int(n * 1024 * 1024 * 1024) }' ;;
+        *)        return 1 ;;
+    esac
+}
+
 build_data_image() {
     local img="$WORK/mint_data.img"
     local size="$DATA_SIZE"
     local payload_size_kb=0
+    local size_kb
 
     require_tools mkfs.vfat mcopy mmd mdir
+
+    size_kb="$(parse_size_kb "$size")" || die "invalid --data-size: $size (use e.g. 512M, 512MiB, 3G, 3GB)"
 
     if [ -d "$PAYLOAD" ]; then
         payload_size_kb="$(du -sk "$PAYLOAD" | awk '{print $1}')"
         local needed_kb=$(( payload_size_kb * 3 / 2 + 128 * 1024 ))
-        local size_kb
-        case "$size" in
-            *G|*g) size_kb=$(( ${size%[Gg]} * 1024 * 1024 )) ;;
-            *M|*m) size_kb=$(( ${size%[Mm]} * 1024 )) ;;
-            *K|*k) size_kb=$(( ${size%[Kk]} )) ;;
-            *)     size_kb=$(( size / 1024 )) ;;
-        esac
         if [ "$needed_kb" -gt "$size_kb" ]; then
             local new_mb=$(( (needed_kb + 1023) / 1024 ))
             size="${new_mb}M"
@@ -327,10 +483,29 @@ action_start() {
         die "a VM is already running in $WORK (pid $existing_pid); run 'stop' or 'clean' first"
     fi
 
-    mkdir -p "$WORK"
     if [ "$FRESH" -eq 1 ]; then
-        info "--fresh: removing old disks/images from $WORK"
-        rm -f "$WORK"/target*.qcow2 "$WORK/mint_data.img" "$WORK/OVMF_VARS.fd"
+        local fresh_files=() f
+        for f in "$WORK"/target*.qcow2 "$WORK/mint_data.img" "$WORK/OVMF_VARS.fd"; do
+            [ -e "$f" ] && fresh_files+=("$f")
+        done
+        info "--fresh will delete:"
+        if [ "${#fresh_files[@]}" -gt 0 ]; then
+            for f in "${fresh_files[@]}"; do
+                info "  $f"
+            done
+        else
+            info "  (nothing to delete in $WORK)"
+        fi
+        confirm "Recreate disks/images in $WORK?" || die "aborted"
+        if [ "${#fresh_files[@]}" -gt 0 ]; then
+            rm -f "${fresh_files[@]}"
+        fi
+    fi
+    mkdir -p "$WORK"
+
+    # For boot-installed, validate the existing disk before creating anything.
+    if [ "$BOOT_INSTALLED" -eq 1 ]; then
+        [ -f "$WORK/target1.qcow2" ] || die "target1.qcow2 not found in $WORK (install first or avoid --fresh)"
     fi
 
     # Target disks (qcow2, sparse).
@@ -346,8 +521,6 @@ action_start() {
     # MINT_DATA FAT32 image (not needed when booting an installed disk).
     if [ "$BOOT_INSTALLED" -eq 0 ]; then
         build_data_image
-    else
-        [ -f "$WORK/target1.qcow2" ] || die "target1.qcow2 not found in $WORK"
     fi
 
     # Virtualization backend.
@@ -379,7 +552,9 @@ action_start() {
     if [ "$BOOT_INSTALLED" -eq 0 ]; then
         qemu_args+=(
             -cdrom "$ISO"
-            -drive "file=$WORK/mint_data.img,format=raw,if=virtio"
+            -drive "if=none,id=payload,file=$WORK/mint_data.img,format=raw"
+            -device "qemu-xhci,id=xhci"
+            -device "usb-storage,drive=payload,bus=xhci.0"
         )
     fi
     for i in $(seq 1 "$TARGETS"); do
@@ -389,8 +564,10 @@ action_start() {
     if [ "$MODE" = "uefi" ]; then
         find_ovmf || die "OVMF firmware not found on host (checked /usr/share/OVMF and /usr/share/ovmf); UEFI mode unavailable"
         if [ -n "$OVMF_VARS" ]; then
-            cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
-            chmod u+w "$WORK/OVMF_VARS.fd"
+            if [ ! -f "$WORK/OVMF_VARS.fd" ] || [ "$FRESH" -eq 1 ]; then
+                cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
+                chmod u+w "$WORK/OVMF_VARS.fd"
+            fi
             qemu_args+=(
                 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE"
                 -drive "if=pflash,format=raw,unit=1,file=$WORK/OVMF_VARS.fd"
@@ -407,40 +584,51 @@ action_start() {
     printf 'ACTION=%q\nMODE=%q\nISO=%q\nWORK=%q\n' start "$MODE" "$ISO" "$WORK" > "$WORK/run.env"
 
     info "Starting QEMU ($MODE, accel=$accel, RAM=${MEM}M, cpus=$SMP)"
+    rm -f "$WORK/qemu.pid" "$QMP_SOCK" "$HMP_SOCK"
     local launcher=(setsid)
     command -v setsid >/dev/null 2>&1 || launcher=()
+    STARTED_PID=""
+    trap 'cleanup_started_vm; exit 130' INT
+    trap 'cleanup_started_vm; exit 143' TERM
     nohup "${launcher[@]}" qemu-system-x86_64 "${qemu_args[@]}" \
         </dev/null >"$WORK/qemu.log" 2>&1 &
-    echo $! > "$WORK/qemu.pid"
+    STARTED_PID=$!
 
-    # Wait for QMP/HMP sockets and a live process.
-    local ready=0
+    # Wait for QEMU's -pidfile and the monitor sockets; trust -pidfile only.
+    local ready=0 pid=""
     for _ in $(seq 1 50); do
-        if ! kill -0 "$(cat "$WORK/qemu.pid" 2>/dev/null)" 2>/dev/null; then
-            echo "--- qemu.log ---" >&2
-            cat "$WORK/qemu.log" >&2 || true
-            die "QEMU exited during startup"
-        fi
-        if [ -S "$QMP_SOCK" ] && [ -S "$HMP_SOCK" ]; then
-            ready=1
-            break
+        if [ -s "$WORK/qemu.pid" ]; then
+            pid="$(cat "$WORK/qemu.pid" 2>/dev/null || true)"
+            if [ -n "$pid" ] && pid_is_qemu "$pid"; then
+                if [ -S "$QMP_SOCK" ] && [ -S "$HMP_SOCK" ]; then
+                    ready=1
+                    break
+                fi
+            elif [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+                break
+            fi
         fi
         sleep 0.2
     done
     if [ "$ready" -ne 1 ]; then
+        cleanup_started_vm
+        STARTED_PID=""
+        trap - INT TERM
         echo "--- qemu.log ---" >&2
         cat "$WORK/qemu.log" >&2 || true
-        die "QEMU monitor sockets did not appear"
+        die "QEMU failed to become ready (pidfile/monitor sockets did not appear)"
     fi
+    STARTED_PID=""
+    trap - INT TERM
 
-    info "VM started: pid $(cat "$WORK/qemu.pid")"
+    info "VM started: pid $pid"
     info "  work dir: $WORK"
     info "  QMP:      $QMP_SOCK"
     info "  HMP:      $HMP_SOCK"
     info "  serial:   $WORK/serial.log"
     local drive_list=""
     if [ "$BOOT_INSTALLED" -eq 0 ]; then
-        drive_list="$ISO (cdrom), $WORK/mint_data.img (MINT_DATA)"
+        drive_list="$ISO (cdrom), $WORK/mint_data.img (MINT_DATA, USB mass storage)"
     fi
     for ((i = 1; i <= TARGETS; i++)); do
         [ -n "$drive_list" ] && drive_list+=", "
@@ -461,14 +649,14 @@ action_stop() {
         hmp_send "quit" >/dev/null 2>&1 || true
     fi
     for _ in $(seq 1 20); do
-        kill -0 "$pid" 2>/dev/null || break
+        pid_is_qemu "$pid" || break
         sleep 0.25
     done
-    if kill -0 "$pid" 2>/dev/null; then
+    if pid_is_qemu "$pid"; then
         kill "$pid" 2>/dev/null || true
         sleep 0.5
     fi
-    if kill -0 "$pid" 2>/dev/null; then
+    if pid_is_qemu "$pid"; then
         kill -9 "$pid" 2>/dev/null || true
     fi
     rm -f "$WORK/qemu.pid"
@@ -476,9 +664,14 @@ action_stop() {
 }
 
 action_status() {
-    local pid
+    local pid iso="${ISO:-unknown}"
+    if [ -f "$WORK/run.env" ]; then
+        local saved_iso=""
+        saved_iso="$(. "$WORK/run.env" >/dev/null 2>&1 && printf '%s' "${ISO:-}")" || saved_iso=""
+        [ -n "$saved_iso" ] && iso="$saved_iso"
+    fi
     if pid="$(vm_pid)"; then
-        echo "running pid=$pid work=$WORK iso=${ISO:-unknown}"
+        echo "running pid=$pid work=$WORK iso=$iso"
         [ -f "$WORK/qemu.cmd" ] && echo "cmd: $(cat "$WORK/qemu.cmd")"
     else
         echo "not running work=$WORK"
@@ -496,12 +689,26 @@ action_screenshot() {
         /*) ;;
         *) out="$PWD/$out" ;;
     esac
-    mkdir -p "$(dirname "$out")"
-    local want_ppm=0
     case "$out" in
-        *.ppm|*.PPM) want_ppm=1 ;;
+        *[[:space:]]*) die "screenshot path must not contain whitespace: $out" ;;
     esac
-    local ppm="${out%.*}.ppm"
+    local out_dir out_base ppm_base ppm want_ppm=0
+    out_dir="$(dirname "$out")"
+    out_base="$(basename "$out")"
+    mkdir -p "$out_dir"
+    case "$out_base" in
+        *.ppm|*.PPM)
+            want_ppm=1
+            ppm_base="$out_base"
+            ;;
+        *.*)
+            ppm_base="${out_base%.*}.ppm"
+            ;;
+        *)
+            ppm_base="$out_base.ppm"
+            ;;
+    esac
+    ppm="$out_dir/$ppm_base"
     rm -f "$ppm"
     hmp_send "screendump $ppm" >/dev/null || true
     for _ in $(seq 1 30); do
@@ -510,12 +717,14 @@ action_screenshot() {
     done
     [ -s "$ppm" ] || die "screendump did not produce $ppm"
     if [ "$want_ppm" -eq 1 ]; then
-        mv "$ppm" "$out"
+        if [ "$ppm" != "$out" ]; then
+            mv "$ppm" "$out"
+        fi
     elif command -v convert >/dev/null 2>&1; then
         convert "$ppm" "$out"
         rm -f "$ppm"
     else
-        out="$ppm"
+        die "cannot convert $ppm to PNG: ImageMagick 'convert' not found (PPM left at $ppm)"
     fi
     echo "$out"
 }
@@ -523,9 +732,17 @@ action_screenshot() {
 action_key() {
     vm_pid >/dev/null || die "VM is not running in $WORK"
     [ "${#POSITIONAL[@]}" -ge 1 ] || die "key requires at least one combo (e.g. down, ret, ctrl-alt-f2)"
-    local combo
+    local combo out flat
     for combo in "${POSITIONAL[@]}"; do
-        hmp_send "sendkey $combo $HOLD_MS" >/dev/null || true
+        if ! out="$(hmp_send "sendkey $combo $HOLD_MS" 2>&1)"; then
+            echo "test-vm: ERROR: failed to send key combo '$combo' over HMP" >&2
+            return 1
+        fi
+        if grep -qiE '(^|[^a-z])error|invalid|unknown command' <<<"$out"; then
+            flat="$(tr '\n' ' ' <<<"$out")"
+            echo "test-vm: ERROR: HMP rejected key combo '$combo': $flat" >&2
+            return 1
+        fi
         sleep 0.25
     done
 }
@@ -555,7 +772,7 @@ def combo(ch):
         return ch
     if "A" <= ch <= "Z":
         return "shift-" + ch.lower()
-    raise SystemExit(f"unsupported character: {ch!r}")
+    raise SystemExit(f"test-vm: ERROR: unsupported character: {ch!r}")
 for ch in text:
     k = combo(ch)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -583,13 +800,31 @@ action_qmp() {
 }
 
 action_clean() {
-    action_stop >/dev/null 2>&1 || true
-    if [ -d "$WORK" ]; then
-        rm -rf "$WORK"
-        info "Removed $WORK"
-    else
-        info "Nothing to clean ($WORK does not exist)"
+    local work_real scratch_real safe=0
+    work_real="$(realpath -m -- "$WORK" 2>/dev/null || printf '%s\n' "$WORK")"
+    scratch_real="$(realpath -m -- "$SCRATCH" 2>/dev/null || printf '%s\n' "$SCRATCH")"
+    if [ "$work_real" != "$scratch_real" ]; then
+        case "$work_real" in
+            "$scratch_real"/*) safe=1 ;;
+        esac
     fi
+    if [ "$safe" -ne 1 ]; then
+        die "refusing to clean $WORK: not under scratch root $SCRATCH"
+    fi
+    if [ ! -d "$WORK" ]; then
+        info "Nothing to clean ($WORK does not exist)"
+        return 0
+    fi
+    info "clean will delete: $WORK"
+    local entry
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        info "  $entry"
+    done < <(find "$WORK" -mindepth 1 -maxdepth 1 2>/dev/null | sort)
+    confirm "Delete $WORK and stop its VM?" || die "aborted"
+    action_stop >/dev/null 2>&1 || true
+    rm -rf "$WORK"
+    info "Removed $WORK"
 }
 
 action_boot_installed() {
@@ -637,5 +872,5 @@ case "$ACTION" in
     check-installed)   action_check_installed ;;
     boot-installed)    action_boot_installed ;;
     help)              usage ;;
-    *)                 usage >&2; die "unknown action: $ACTION" ;;
+    *)                 die_usage "unknown action: $ACTION (try --help)" ;;
 esac

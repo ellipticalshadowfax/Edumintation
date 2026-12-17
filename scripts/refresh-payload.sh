@@ -24,6 +24,14 @@
 #   --skip-files    Skip copying ~/.sword.
 #   -h, --help      Show this help.
 #
+# Environment overrides:
+#   CONFIG_FILE=...  Package list file (default: <repo>/config/packages.list)
+#   PAYLOAD_DIR=...  Payload output directory (default: <repo>/payload)
+#   SCRATCH_DIR=...  Scratch/cache directory (default: ~/.cache/mint-autoinstall)
+#   APT_STATE=...    Throwaway APT state directory (default: $SCRATCH_DIR/mint-payload-apt)
+#   SWORD_SRC=...    SWORD data source directory (default: ~/.sword)
+#   VERDAD_ZIP=...   Verdad AppImage zip (default: <repo>/assets/verdad-linux-x86_64.zip)
+#
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,21 +58,41 @@ EXTRA_PKGS=()
 SKIP_APPS=0
 SKIP_FILES=0
 
-log()  { printf '[refresh-payload] %s\n' "$*"; }
-warn() { printf '[refresh-payload] WARNING: %s\n' "$*" >&2; }
-die()  { printf '[refresh-payload] ERROR: %s\n' "$*" >&2; exit 1; }
+log()  { printf 'refresh-payload: %s\n' "$*"; }
+warn() { printf 'refresh-payload: WARNING: %s\n' "$*" >&2; }
+die()  { printf 'refresh-payload: ERROR: %s\n' "$*" >&2; exit 1; }
+die_usage() { printf 'refresh-payload: ERROR: %s\n' "$*" >&2; usage >&2; exit 2; }
 
-usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "${BASH_SOURCE[0]}"; }
+usage() {
+  awk '
+    NR==1 { next }
+    /^#/ {
+      line=$0
+      sub(/^# ?/, "", line)
+      if (!started && line == "") next
+      started=1
+      print line
+      next
+    }
+    { exit }
+  ' "${BASH_SOURCE[0]}"
+}
 
 while (($#)); do
   case "$1" in
     --deb)
-      [[ $# -ge 2 ]] || die "--deb requires a path"
+      if [[ $# -lt 2 ]] || [[ -z "$2" ]] || [[ "$2" == -* ]]; then
+        die_usage "--deb requires a path"
+      fi
       EXTRA_DEBS+=("$2")
       shift 2
       ;;
     --deb=*)
-      EXTRA_DEBS+=("${1#--deb=}")
+      deb_arg="${1#--deb=}"
+      if [[ -z "$deb_arg" ]] || [[ "$deb_arg" == -* ]]; then
+        die_usage "--deb requires a path"
+      fi
+      EXTRA_DEBS+=("$deb_arg")
       shift
       ;;
     --skip-apps)
@@ -84,7 +112,7 @@ while (($#)); do
       while (($#)); do EXTRA_PKGS+=("$1"); shift; done
       ;;
     -*)
-      die "unknown option: $1 (try --help)"
+      die_usage "unknown option: $1 (try --help)"
       ;;
     *)
       EXTRA_PKGS+=("$1")
@@ -96,8 +124,14 @@ done
 command -v apt-get >/dev/null || die "apt-get not found"
 command -v dpkg-scanpackages >/dev/null || die "dpkg-scanpackages not found (dpkg-dev)"
 command -v dpkg-deb >/dev/null || die "dpkg-deb not found"
-command -v curl >/dev/null || die "curl not found"
-command -v python3 >/dev/null || die "python3 not found"
+if ((SKIP_APPS == 0)); then
+  command -v curl >/dev/null || die "curl not found"
+  command -v python3 >/dev/null || die "python3 not found"
+  command -v unzip >/dev/null || die "unzip not found"
+fi
+if ((SKIP_FILES == 0)); then
+  command -v rsync >/dev/null || die "rsync not found"
+fi
 [[ -f "$CONFIG_FILE" ]] || die "config file not found: $CONFIG_FILE"
 
 mkdir -p "$DEBS_DIR" "$APPS_DIR" "$FILES_DIR" "$SCRATCH_DIR" "$WORK_DIR"
@@ -109,12 +143,14 @@ DROPPED_SPECS=()   # pkg=version requests so apt resolves the exact dropped deb
 for deb in "${EXTRA_DEBS[@]}"; do
   [[ -f "$deb" ]] || die "dropped .deb not found: $deb"
   dpkg-deb --info "$deb" >/dev/null 2>&1 || die "not a valid .deb: $deb"
-  cp -f -- "$deb" "$DEBS_DIR/$(basename -- "$deb")"
   pkg="$(dpkg-deb -f "$deb" Package)"
   ver="$(dpkg-deb -f "$deb" Version)"
   arch="$(dpkg-deb -f "$deb" Architecture)"
-  [[ "$arch" == "amd64" || "$arch" == "all" ]] \
-    || warn "$(basename -- "$deb") has architecture $arch, target is amd64"
+  # Reject foreign-architecture debs before copying or registering them.
+  if [[ "$arch" != "amd64" && "$arch" != "all" ]]; then
+    die "$(basename -- "$deb") has architecture $arch; target is amd64 (refusing to copy/register it)"
+  fi
+  cp -f -- "$deb" "$DEBS_DIR/$(basename -- "$deb")"
   DROPPED_SPECS+=("${pkg}=${ver}")
   # Remember dropped package names so preseed/provision.sh installs them too.
   extra_list="$PAYLOAD_DIR/extra-packages.txt"
@@ -179,9 +215,11 @@ while IFS= read -r line; do
   line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
   [[ -z "$line" ]] && continue
   [[ "$line" == deb[[:space:]]* ]] && continue
-  for word in $line; do
-    CONFIG_PKGS+=("$word")
-  done
+  words=()
+  read -r -a words <<< "$line" || true
+  if ((${#words[@]})); then
+    CONFIG_PKGS+=("${words[@]}")
+  fi
 done < "$CONFIG_FILE"
 
 REQ_TARGETS=("${CONFIG_PKGS[@]}" "${EXTRA_PKGS[@]}" "${DROPPED_SPECS[@]}")
@@ -219,6 +257,7 @@ apt-get install -y --no-install-recommends --print-uris \
   | awk 'substr($0,1,1) == "\x27" {print $2}' > "$URIS_FILE"
 (($(wc -l < "$URIS_FILE") > 0)) || die "apt-get --print-uris returned no package URIs"
 new_count=0
+missing_count=0
 while IFS= read -r fname; do
   fname="$(basename -- "$fname")"
   [[ -n "$fname" ]] || continue
@@ -234,8 +273,12 @@ while IFS= read -r fname; do
     continue
   else
     warn "closure deb missing from cache and payload: $fname"
+    missing_count=$((missing_count + 1))
   fi
 done < "$URIS_FILE"
+if (( missing_count > 0 )); then
+  die "$missing_count closure deb(s) missing from cache and payload; payload/debs is incomplete"
+fi
 log "payload/debs: $(find "$DEBS_DIR" -maxdepth 1 -name '*.deb' | wc -l) debs ($new_count updated this run)"
 
 # Rebuild repo index with all debs now present.
@@ -503,11 +546,7 @@ sync_sword() {
     return 0
   fi
   mkdir -p "$FILES_DIR/.sword"
-  if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete "$SWORD_SRC/" "$FILES_DIR/.sword/"
-  else
-    cp -a -- "$SWORD_SRC/." "$FILES_DIR/.sword/"
-  fi
+  rsync -a --delete "$SWORD_SRC/" "$FILES_DIR/.sword/"
   log "mirrored $SWORD_SRC -> payload/files/.sword ($(find "$FILES_DIR/.sword" -type f | wc -l) files, $(du -sh "$FILES_DIR/.sword" | awk '{print $1}'))"
 }
 

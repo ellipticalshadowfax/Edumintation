@@ -33,9 +33,9 @@ log() {
 
 escape_pango() {
     local s="$1"
-    s="${s//&/&amp;}"
-    s="${s//</&lt;}"
-    s="${s//>/&gt;}"
+    s="${s//&/\&amp;}"
+    s="${s//</\&lt;}"
+    s="${s//>/\&gt;}"
     printf '%s' "$s"
 }
 
@@ -70,17 +70,8 @@ locate_debconf_helpers() {
     return 1
 }
 
-set_debconf() {
+set_debconf_pipe() {
     local key="$1" value="$2" type="${3:-string}" reply code
-    if [ -n "$DEBCONF_SET" ]; then
-        if "$DEBCONF_SET" "$key" "$value" >>"$LOG" 2>&1; then
-            if [ -n "${DEBIAN_HAS_FRONTEND:-}" ] && [ -n "${DEBCONF_REDIR:-}" ]; then
-                sh -c '. /usr/share/debconf/confmodule; db_fset "$1" seen true' sh "$key" >>"$LOG" 2>&1 || true
-            fi
-            return 0
-        fi
-        log "debconf-set helper failed for $key"
-    fi
     reply="$(printf 'SET %s %s\n' "$key" "$value" | debconf-communicate ubiquity 2>>"$LOG")"
     code="${reply%% *}"
     if [ "${code:-}" != "0" ]; then
@@ -92,6 +83,27 @@ set_debconf() {
     fi
     printf 'FSET %s seen true\n' "$key" | debconf-communicate ubiquity >>"$LOG" 2>&1 || true
     return 0
+}
+
+set_debconf() {
+    local key="$1" value="$2" type="${3:-string}" mode="${4:-}"
+    # Secret values must not appear in an argv (debconf-set runs as a child
+    # process and /proc/<pid>/cmdline is world-readable in the live session);
+    # mode "secret" feeds them to debconf-communicate over stdin instead.
+    if [ "$mode" = "secret" ]; then
+        set_debconf_pipe "$key" "$value" "$type"
+        return $?
+    fi
+    if [ -n "$DEBCONF_SET" ]; then
+        if "$DEBCONF_SET" "$key" "$value" >>"$LOG" 2>&1; then
+            if [ -n "${DEBIAN_HAS_FRONTEND:-}" ] && [ -n "${DEBCONF_REDIR:-}" ]; then
+                sh -c '. /usr/share/debconf/confmodule; db_fset "$1" seen true' sh "$key" >>"$LOG" 2>&1 || true
+            fi
+            return 0
+        fi
+        log "debconf-set helper failed for $key"
+    fi
+    set_debconf_pipe "$key" "$value" "$type"
 }
 
 get_debconf() {
@@ -271,6 +283,15 @@ collect_disks() {
     done < <(lsblk -dPpo NAME,SIZE,TRAN,RM,TYPE,ROTA,MODEL 2>/dev/null)
 }
 
+disk_state_label() {
+    # Operator-facing label for internal DISK_STATE values.
+    case "$1" in
+        EMPTY) printf 'Empty' ;;
+        DIRTY) printf 'Has data' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
 disk_index() {
     local want="$1" i
     for i in "${!DISK_DEVS[@]}"; do
@@ -286,14 +307,14 @@ choose_disk() {
     local selected idx rc
     local -a rows=()
     for i in "${!DISK_DEVS[@]}"; do
-        rows+=("${DISK_DEVS[$i]}" "${DISK_SIZES[$i]}" "${DISK_BUSES[$i]}" "${DISK_MODELS[$i]}" "${DISK_STATES[$i]}")
+        rows+=("${DISK_DEVS[$i]}" "${DISK_SIZES[$i]}" "${DISK_BUSES[$i]}" "${DISK_MODELS[$i]}" "$(disk_state_label "${DISK_STATES[$i]}")")
     done
 
     while :; do
         selected="$(zenity --list \
             --title "Select Installation Disk" \
             --width 760 --height 360 \
-            --text "<big><b>Select the internal disk to <u>COMPLETELY ERASE</u> and install Linux Mint onto.</b></big>\n\nAll other disks will be left untouched. Disks marked DIRTY are not empty -- all data and partitions on the selected disk will be destroyed." \
+            --text "<big><b>Select the internal disk to <u>COMPLETELY ERASE</u> and install Linux Mint onto.</b></big>\n\nAll other disks will be left untouched. Disks marked 'Has data' are not empty -- all data and partitions on the selected disk will be destroyed." \
             --column "Device" --column "Size" --column "Bus" --column "Model" --column "Contents" \
             --print-column 1 \
             "${rows[@]}")"
@@ -329,7 +350,7 @@ confirm_erase() {
     else
         extra="\n\nThe disk appears to be empty."
     fi
-    msg="<big><b>Are you sure you want to <u>COMPLETELY ERASE</u> this disk and install Linux Mint on it?</b></big>\n\nDevice: <b>$(escape_pango "$TARGET_DISK")</b>\nSize: $(escape_pango "$TARGET_DISK_SIZE")\nModel: $(escape_pango "$TARGET_DISK_MODEL")\nState: $(escape_pango "$TARGET_DISK_STATE")${extra}\n\nThis cannot be undone."
+    msg="<big><b>Are you sure you want to <u>COMPLETELY ERASE</u> this disk and install Linux Mint on it?</b></big>\n\nDevice: <b>$(escape_pango "$TARGET_DISK")</b>\nSize: $(escape_pango "$TARGET_DISK_SIZE")\nModel: $(escape_pango "$TARGET_DISK_MODEL")\nState: $(escape_pango "$(disk_state_label "$TARGET_DISK_STATE")")${extra}\n\nThis cannot be undone."
     if ! zenity --question --title "Confirm Disk Erase" --width 640 --default-cancel \
         --ok-label "Erase Disk and Install" --cancel-label "Cancel" --text "$msg"; then
         cancel_install "Erase confirmation declined"
@@ -341,12 +362,16 @@ confirm_erase() {
 # Non-blocking NIC driver warning
 # ---------------------------------------------------------------------------
 warn_missing_nic_drivers() {
-    local missing="" escaped
+    local missing="" escaped lspci_out
     if ! command -v lspci >/dev/null 2>&1; then
         log "lspci not available; skipping NIC driver check"
         return 0
     fi
-    missing="$(lspci -nnk 2>/dev/null | awk '
+    if ! lspci_out="$(lspci -nnk 2>/dev/null)"; then
+        log "NIC check: could not check PCI devices (lspci failed); skipping NIC driver check"
+        return 0
+    fi
+    missing="$(printf '%s\n' "$lspci_out" | awk '
         function flush() {
             if (dev != "" && isnet && !hasdrv) print dev;
             dev = ""; isnet = 0; hasdrv = 0
@@ -370,7 +395,7 @@ warn_missing_nic_drivers() {
     done <<< "$missing"
     escaped="$(escape_pango "$missing")"
     zenity --warning --title "Network Hardware Warning" --width 680 --ok-label "Continue" \
-        --text "<b>No kernel driver is bound to the following network device(s):</b>\n\n<tt>$escaped</tt>\n\nEthernet/Wi-Fi may not work after installation until a driver is available. You can continue the install; once the machine is connected to a network, run <b>/usr/local/bin/mint-driver-check.sh</b> to check for drivers/firmware." >/dev/null 2>&1 || true
+        --text "<b>No kernel driver is bound to the following network device(s):</b>\n\n<tt>$escaped</tt>\n\nEthernet/Wi-Fi may not work after installation until a driver is available. You can continue the install; once the machine has network access, run <b>sudo /usr/local/bin/mint-driver-check.sh --install</b> to check for and install drivers/firmware." >/dev/null 2>&1 || true
 }
 
 # ---------------------------------------------------------------------------
@@ -403,6 +428,9 @@ valid_username() {
             return 1
             ;;
     esac
+    if command -v getent >/dev/null 2>&1 && getent passwd "$u" >/dev/null 2>&1; then
+        return 1
+    fi
     return 0
 }
 
@@ -414,15 +442,15 @@ collect_identity() {
 
     while :; do
         out="$(zenity --forms --title "Machine Details" --width 540 --separator="$sep" \
-            --text "Enter the details for this machine.\n\nHostname: letters, digits, dots and hyphens (1-63 chars, no leading/trailing hyphen or dot).\nUsername: lowercase letter first, then lowercase letters/digits/hyphens/underscores (max 32).\nThe secret is entered twice; auto-login stays disabled.\n\nRestricted account: a second desktop login with NO admin rights (cannot use sudo or change the system). It can read a read-only shared folder. Restricted username follows the same rules as Username and must differ from the admin username; its secret is entered twice." \
+            --text "Enter this machine's details. Auto-login stays disabled.\nAdmin username: lowercase first, then a-z, 0-9, '-' or '_' (max 32). Hostname: letters, digits, dots, hyphens (1-63).\nRestricted learner: second login with no admin rights and a read-only shared folder; username must differ from the admin username and follows the same rules." \
             --add-entry="Hostname" \
             --add-entry="Full name" \
-            --add-entry="Username" \
-            --add-password="Secret" \
-            --add-password="Confirm secret" \
-            --add-entry="Restricted username" \
-            --add-password="Restricted secret" \
-            --add-password="Confirm restricted secret")"
+            --add-entry="Admin username" \
+            --add-password="Admin password" \
+            --add-password="Confirm admin password" \
+            --add-entry="Restricted learner username" \
+            --add-password="Restricted learner password" \
+            --add-password="Confirm restricted learner password")"
         rc=$?
         if [ "$rc" -ne 0 ]; then
             cancel_install "Machine details form cancelled (rc=$rc)"
@@ -447,26 +475,26 @@ collect_identity() {
             errors+=("Full name must not contain control characters.")
         fi
         if ! valid_username "$username"; then
-            errors+=("Username is invalid (must start with a lowercase letter; lowercase letters, digits, hyphens, underscores only; max 32 chars; not a reserved system name).")
+            errors+=("Admin username is invalid (must start with a lowercase letter; lowercase letters, digits, hyphens, underscores only; max 32 chars; not a reserved system name).")
         fi
         if [ -z "$pw1" ]; then
-            errors+=("Secret must not be empty.")
+            errors+=("Admin password must not be empty.")
         elif [[ "$pw1" == *$'\n'* ]] || [[ "$pw1" == *$'\r'* ]]; then
-            errors+=("Secret must not contain line breaks.")
+            errors+=("Admin password must not contain line breaks.")
         elif [ "$pw1" != "$pw2" ]; then
-            errors+=("The two secret entries do not match.")
+            errors+=("The two admin password entries do not match.")
         fi
         if ! valid_username "$second_username"; then
-            errors+=("Restricted username is invalid (must start with a lowercase letter; lowercase letters, digits, hyphens, underscores only; max 32 chars; not a reserved system name).")
+            errors+=("Restricted learner username is invalid (must start with a lowercase letter; lowercase letters, digits, hyphens, underscores only; max 32 chars; not a reserved system name).")
         elif [ "$second_username" = "$username" ]; then
-            errors+=("Restricted username must differ from the admin username.")
+            errors+=("Restricted learner username must differ from the admin username.")
         fi
         if [ -z "$second_pw1" ]; then
-            errors+=("Restricted secret must not be empty.")
+            errors+=("Restricted learner password must not be empty.")
         elif [[ "$second_pw1" == *$'\n'* ]] || [[ "$second_pw1" == *$'\r'* ]]; then
-            errors+=("Restricted secret must not contain line breaks.")
+            errors+=("Restricted learner password must not contain line breaks.")
         elif [ "$second_pw1" != "$second_pw2" ]; then
-            errors+=("The two restricted secret entries do not match.")
+            errors+=("The two restricted learner password entries do not match.")
         fi
 
         if [ "${#errors[@]}" -eq 0 ]; then
@@ -493,10 +521,10 @@ collect_identity() {
     TARGET_SECOND_SECRET1="$second_pw1"
     TARGET_SECOND_SECRET2="$second_pw2"
     log "Identity collected: hostname=$TARGET_HOSTNAME username=$TARGET_USERNAME"
-    log "Restricted identity collected: username=$TARGET_SECOND_USERNAME"
+    log "Restricted learner identity collected: username=$TARGET_SECOND_USERNAME"
 }
 
-# Write the restricted account's username and password (two lines) to a
+# Write the restricted learner's username and password (two lines) to a
 # root-only file on tmpfs for provision.sh to read from the live environment.
 write_second_user_file() {
     local dir=/run/mint-autoinstall old_umask
@@ -510,7 +538,7 @@ write_second_user_file() {
     fi
     umask "$old_umask"
     chmod 0600 "$dir/second-user" || return 1
-    log "Wrote restricted credentials to $dir/second-user (username=$TARGET_SECOND_USERNAME)"
+    log "Wrote restricted learner credentials to $dir/second-user (username=$TARGET_SECOND_USERNAME)"
     return 0
 }
 
@@ -520,8 +548,8 @@ write_debconf_values() {
     set_debconf grub-installer/bootdev "$TARGET_DISK" string || failed=1
     set_debconf passwd/user-fullname "$TARGET_FULLNAME" string || failed=1
     set_debconf passwd/username "$TARGET_USERNAME" string || failed=1
-    set_debconf passwd/user-password "$TARGET_SECRET1" string || failed=1
-    set_debconf passwd/user-password-again "$TARGET_SECRET2" string || failed=1
+    set_debconf passwd/user-password "$TARGET_SECRET1" string secret || failed=1
+    set_debconf passwd/user-password-again "$TARGET_SECRET2" string secret || failed=1
     set_debconf user-setup/allow-password-weak true boolean || failed=1
     set_debconf user-setup/allow-password-empty false boolean || failed=1
     set_debconf passwd/auto-login false boolean || failed=1
@@ -570,14 +598,14 @@ main() {
     collect_identity
 
     if ! write_second_user_file; then
-        zenity --error --title "Failed to Save Restricted Account" --width 520 \
-            --text "The restricted account credentials could not be saved. The installation was stopped before any disk was modified." >/dev/null 2>&1 || true
+        zenity --error --title "Failed to Save Restricted Learner" --width 520 \
+            --text "The restricted learner's login could not be saved. Setup stopped before any disk was modified.\n\nDetails: could not write /run/mint-autoinstall/second-user." >/dev/null 2>&1 || true
         abort_install "Failed to write second user credentials"
     fi
 
     if ! write_debconf_values; then
         zenity --error --title "Failed to Save Install Answers" --width 520 \
-            --text "The installation answers could not be saved to debconf. The installation was stopped before any disk was modified." >/dev/null 2>&1 || true
+            --text "The installation answers could not be saved, so setup stopped before any disk was modified.\n\nDetails: debconf write/verification failed; see /tmp/preinstall.log for the exact error." >/dev/null 2>&1 || true
         abort_install "Failed to write debconf answers"
     fi
 

@@ -2,7 +2,13 @@
 # Remaster the stock Linux Mint 22.3 Cinnamon ISO with preseed files and
 # automatic-install boot entries. Does NOT modify squashfs, vmlinuz or initrd.
 # Usage:
+#   scripts/build-iso.sh [-h|--help]
 #   STOCK_ISO=/path/to/linuxmint-22.3-cinnamon-64bit.iso scripts/build-iso.sh
+#
+# Environment overrides:
+#   STOCK_ISO     Stock Linux Mint ISO input path
+#   PRESEED_DIR   Directory of preseed files to overlay at /preseed
+#   OUT_ISO       Output remastered ISO path
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,9 +27,51 @@ TIMEOUT_TENTHS=50
 die() { echo "build-iso: ERROR: $*" >&2; exit 1; }
 info() { echo "build-iso: $*"; }
 
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [-h|--help]
+
+Remaster the stock Linux Mint 22.3 Cinnamon ISO with the preseed files and an
+automatic-install boot entry.
+
+Environment overrides:
+  STOCK_ISO     Stock Linux Mint ISO input path
+                (current: $STOCK_ISO)
+  PRESEED_DIR   Directory of preseed files to overlay at /preseed
+                (current: $PRESEED_DIR)
+  OUT_ISO       Output remastered ISO path
+                (current: $OUT_ISO)
+
+Options:
+  -h, --help    Show this help and exit
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "build-iso: ERROR: unknown argument: $1 (try --help)" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
 [ -f "$STOCK_ISO" ] || die "stock ISO not found: $STOCK_ISO (set STOCK_ISO=/path/to/linuxmint-22.3-cinnamon-64bit.iso)"
 command -v xorriso >/dev/null 2>&1 || die "xorriso is required"
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
+command -v realpath >/dev/null 2>&1 || die "realpath is required"
+
+# Never let the build delete or overwrite its own input ISO.
+if [ -e "$OUT_ISO" ] && [ "$OUT_ISO" -ef "$STOCK_ISO" ]; then
+    die "OUT_ISO must not be the same file as STOCK_ISO: $OUT_ISO"
+fi
+[ "$(realpath -m -- "$OUT_ISO")" != "$(realpath -m -- "$STOCK_ISO")" ] \
+    || die "OUT_ISO must not be the same file as STOCK_ISO: $OUT_ISO"
 
 mkdir -p "$(dirname "$OUT_ISO")"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mint-build-iso.XXXXXX")"
@@ -86,7 +134,6 @@ grub_header = (
     f"\tinitrd\t/casper/initrd.lz\n"
     f"}}\n\n"
 )
-grub_header = grub_header.replace("${iso_path}", "${iso_path}")
 with open(grub_path, "w", encoding="utf-8") as f:
     f.write(grub_header + grub)
 
@@ -138,21 +185,23 @@ with open(isolinux_path, "w", encoding="utf-8") as f:
 PY
 
 # ---------------------------------------------------------------------------
-# 3. Prepare preseed overlay (whatever files exist; preseed/ is read-only input).
+# 3. Prepare preseed overlay (preseed/ is read-only input).
+#    An ISO without /preseed cannot autoinstall, so refuse to build one.
 # ---------------------------------------------------------------------------
 map_args=()
 PRESEED_FILE_LIST="$WORK/preseed-files.list"
 : > "$PRESEED_FILE_LIST"
-if [ -d "$PRESEED_DIR" ] && [ -n "$(find "$PRESEED_DIR" -mindepth 1 -type f -print -quit 2>/dev/null)" ]; then
-    info "Overlaying preseed files from $PRESEED_DIR:"
-    (cd "$PRESEED_DIR" && find . -type f -printf '%P\n' | sort) | tee "$PRESEED_FILE_LIST" | sed 's/^/  \/preseed\//'
-    # Copy into a staging directory so the ISO tree gets a clean /preseed path.
-    mkdir -p "$WORK/preseed"
-    (cd "$PRESEED_DIR" && find . -mindepth 1 -maxdepth 1 -exec cp -a {} "$WORK/preseed/" \;)
-    map_args=(-map "$WORK/preseed" /preseed)
-else
-    info "WARNING: no files in $PRESEED_DIR; building ISO without /preseed contents"
+[ -d "$PRESEED_DIR" ] \
+    || die "preseed directory not found: $PRESEED_DIR (set PRESEED_DIR=/path/to/preseed)"
+if [ -z "$(find "$PRESEED_DIR" -mindepth 1 -type f -print -quit 2>/dev/null || true)" ]; then
+    die "preseed directory has no files: $PRESEED_DIR (refusing to build an ISO without /preseed)"
 fi
+info "Overlaying preseed files from $PRESEED_DIR:"
+(cd "$PRESEED_DIR" && find . -type f -printf '%P\n' | sort) | tee "$PRESEED_FILE_LIST" | sed 's/^/  \/preseed\//'
+# Copy into a staging directory so the ISO tree gets a clean /preseed path.
+mkdir -p "$WORK/preseed"
+(cd "$PRESEED_DIR" && find . -mindepth 1 -maxdepth 1 -exec cp -a {} "$WORK/preseed/" \;)
+map_args=(-map "$WORK/preseed" /preseed)
 
 # ---------------------------------------------------------------------------
 # 4. Build remastered ISO, replaying El Torito + isohybrid boot metadata.
@@ -164,6 +213,7 @@ xorriso \
     -outdev "$OUT_ISO" \
     -volid "$VOLID" \
     -map "$WORK/grub.cfg" /boot/grub/grub.cfg \
+    -map "$WORK/isolinux.cfg" /isolinux/isolinux.cfg \
     -map "$WORK/live.cfg" /isolinux/live.cfg \
     "${map_args[@]}" \
     -assess_indev_features replay \
@@ -200,30 +250,29 @@ mkdir -p "$WORK/verify-configs"
 xorriso -indev "$OUT_ISO" -osirrox on \
     -extract /boot/grub/grub.cfg "$WORK/verify-configs/grub.cfg" \
     -extract /isolinux/live.cfg "$WORK/verify-configs/live.cfg" \
+    -extract /isolinux/isolinux.cfg "$WORK/verify-configs/isolinux.cfg" \
     >/dev/null 2>&1 || die "failed to re-extract boot configs from output ISO"
 grep -q "$AUTO_LABEL" "$WORK/verify-configs/grub.cfg" || die "auto entry missing from ISO grub.cfg"
 grep -q "$AUTO_LABEL" "$WORK/verify-configs/live.cfg" || die "auto entry missing from ISO live.cfg"
+grep -Eq "default[[:space:]]+vesamenu\\.c32" "$WORK/verify-configs/isolinux.cfg" || die "isolinux.cfg update missing from output ISO"
 grep -q "Start Linux Mint 22.3 Cinnamon 64-bit" "$WORK/verify-configs/grub.cfg" || die "stock GRUB entry missing"
 grep -q "label live" "$WORK/verify-configs/live.cfg" || die "stock ISOLINUX entry missing"
 grep -q "file=/cdrom/preseed/mint.seed" "$WORK/verify-configs/grub.cfg" || die "seed arg missing from grub.cfg"
 grep -q "file=/cdrom/preseed/mint.seed" "$WORK/verify-configs/live.cfg" || die "seed arg missing from live.cfg"
 
 # Verify every source preseed file is present in the ISO with identical content.
-if [ -s "$PRESEED_FILE_LIST" ]; then
-    mkdir -p "$WORK/verify-preseed"
-    while IFS= read -r rel; do
-        [ -n "$rel" ] || continue
-        mkdir -p "$WORK/verify-preseed/$(dirname "$rel")"
-        xorriso -indev "$OUT_ISO" -osirrox on \
-            -extract "/preseed/$rel" "$WORK/verify-preseed/$rel" >/dev/null 2>&1 \
-            || die "/preseed/$rel missing from output ISO"
-        cmp -s "$PRESEED_DIR/$rel" "$WORK/verify-preseed/$rel" \
-            || die "/preseed/$rel content differs in output ISO"
-        info "  verified /preseed/$rel"
-    done < "$PRESEED_FILE_LIST"
-else
-    info "  no preseed files to verify"
-fi
+[ -s "$PRESEED_FILE_LIST" ] || die "preseed file list is empty; refusing to claim a verified ISO"
+mkdir -p "$WORK/verify-preseed"
+while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    mkdir -p "$WORK/verify-preseed/$(dirname "$rel")"
+    xorriso -indev "$OUT_ISO" -osirrox on \
+        -extract "/preseed/$rel" "$WORK/verify-preseed/$rel" >/dev/null 2>&1 \
+        || die "/preseed/$rel missing from output ISO"
+    cmp -s "$PRESEED_DIR/$rel" "$WORK/verify-preseed/$rel" \
+        || die "/preseed/$rel content differs in output ISO"
+    info "  verified /preseed/$rel"
+done < "$PRESEED_FILE_LIST"
 
 SIZE_BYTES="$(stat -c %s "$OUT_ISO")"
 SIZE_SECTORS=$(( (SIZE_BYTES + 511) / 512 ))

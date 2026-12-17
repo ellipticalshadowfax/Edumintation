@@ -1,38 +1,50 @@
 # Mint 22.3 autoinstall payload configuration.
 #
-# Package names (one per line, used by scripts/refresh-payload.sh to build the
-# offline APT repo in payload/debs/ and by preseed/provision.sh to install on
-# the target).
+# Consumed ONLY by scripts/refresh-payload.sh to fetch the offline payload
+# .debs into payload/debs/. It is NOT read by the installer or provisioner at
+# boot: preseed/provision.sh has a hardcoded PKGS=(...) array that MUST be kept
+# in sync with the package names below (43 entries).
+#
+# Syntax contract:
+#   - One or more package names per line (whitespace-separated).
+#   - Full-line comments and inline "#" comments are allowed.
+#   - Blank lines are ignored.
+#   - "deb ..." lines are APT sources used ONLY on the online build host to
+#     resolve/download the payload; they are never installed on the target.
+#   - Entries marked "required by provision.sh" must not be removed unless the
+#     matching provisioning step is also removed.
+#
+# General desktop / productivity
 inkscape
 libreoffice
-libreoffice-gtk3
-libreoffice-gnome
-klavaro
+libreoffice-gtk3           # GTK3 dialogs/file picker integration for LibreOffice
+libreoffice-gnome          # GNOME/GTK integration bits for LibreOffice
+klavaro                    # typing tutor
 mc
-dict
-dictd
-dict-gcide
+dict                       # dictionary client
+dictd                      # dictionary server (required by provision.sh enable_dictd_service)
+dict-gcide                 # GCIDE dictionary data for dictd
 goldendict-ng
-goldendict-wordnet
+goldendict-wordnet         # WordNet data for GoldenDict-ng
 gimp
 network-manager-openvpn
 network-manager-openvpn-gnome
 recoll
 
-# Restricted-user / parental controls / educational software
-quota
-timekpr-next
-gcompris-qt
-tuxmath
-qalculate-gtk
-gnuplot
-stellarium
-krita
-kalzium
-step
-solfege
-kbruch
-dia
+# Restricted-learner / parental controls / educational software
+quota                      # ext4 user quota tools (required by provision.sh setup_user_quota)
+timekpr-next               # screen-time limits (required by provision.sh enable_timekpr_service)
+gcompris-qt                # educational activity suite
+tuxmath                    # math arcade
+qalculate-gtk              # calculator
+gnuplot                    # plotting
+stellarium                 # planetarium
+krita                      # painting
+kalzium                    # chemistry
+step                       # KDE interactive physics simulator
+solfege                    # ear training
+kbruch                     # fraction trainer
+dia                        # diagram editor
 
 # CoMaps Qt6 runtime dependencies
 libqt6core6t64
@@ -49,8 +61,11 @@ libqt6positioning6
 libqt6positioning6-plugins
 qt6-qpa-plugins
 qt6-image-formats-plugins
-geoclue-2.0
+geoclue-2.0               # geo provider for Qt6 Positioning (CoMaps maps/navigation)
 
+# ---------------------------------------------------------------------------
+# Build-host-only APT sources (never installed on the target)
+# ---------------------------------------------------------------------------
 # APT sources used only to resolve/download the payload on the online build
 # host. All are marked [trusted=yes] so no keyrings are needed. Pinning for
 # jammy is set by scripts/refresh-payload.sh (jammy only supplies packages not

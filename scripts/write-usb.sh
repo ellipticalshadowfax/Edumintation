@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Write the remastered ISO to a USB stick and add a FAT32 MINT_DATA partition 3.
+# Write the remastered ISO to a USB stick and add a FAT32 MINT_DATA partition
+# in the first free partition slot (usually 3).
 #
 # SAFETY: With no arguments (or --help) this script only prints usage and does
 # nothing. Writing requires BOTH an explicit whole-disk --device /dev/sdX and
-# --yes, must run as root, and refuses mounted disks or the host root disk.
+# --yes (or -y), must run as root, and refuses mounted disks or the host root
+# disk.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,25 +21,28 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") --device /dev/sdX --yes [options]
 
-Write $ISO to a USB whole-disk device and create partition 3 labelled MINT_DATA:
+Write $ISO to a USB whole-disk device and create a MINT_DATA partition in the
+first free partition slot (usually 3):
   1. dd the hybrid ISO to the device (partitions 1/2 come from the ISO)
-  2. append partition 3 after the ISO, type 0x0c, 1 MiB aligned
-  3. mkfs.vfat -F32 -n MINT_DATA on partition 3
+  2. append the MINT_DATA partition in the first free slot (usually 3) after
+     the ISO, type 0x0c, 1 MiB aligned
+  3. mkfs.vfat -F32 -n MINT_DATA on that partition
   4. mount it and copy payload/ (debs/, apps/, files/)
 
 Options:
   --device /dev/sdX   Whole-disk block device to overwrite (REQUIRED, DESTRUCTIVE)
-  --yes               Confirm you really want to erase that device (REQUIRED)
+  --yes, -y           Confirm you really want to erase that device (REQUIRED)
   --iso PATH          Remastered ISO (default: $ISO)
   --payload DIR       Payload directory to copy (default: $PAYLOAD)
   --no-copy           Create/format MINT_DATA but skip copying payload/
   -h, --help          Show this help and do nothing
 
-Without --device and --yes this script is a no-op.
+Without both --device and --yes this script refuses to run.
 EOF
 }
 
 die() { echo "write-usb: ERROR: $*" >&2; exit 1; }
+usage_die() { echo "write-usb: ERROR: $*" >&2; usage >&2; exit 2; }
 info() { echo "write-usb: $*"; }
 
 if [ "$#" -eq 0 ]; then
@@ -48,38 +53,51 @@ fi
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --device)
-            [ "$#" -ge 2 ] || die "--device needs a value"
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+                usage_die "--device requires a path (got: ${2:-<missing>})"
+            fi
             DEVICE="$2"; shift 2 ;;
         --device=*)
-            DEVICE="${1#*=}"; shift ;;
+            DEVICE="${1#*=}"
+            [ -n "$DEVICE" ] || usage_die "--device requires a path"
+            shift ;;
         --yes|-y)
             YES=1; shift ;;
         --iso)
-            [ "$#" -ge 2 ] || die "--iso needs a value"
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+                usage_die "--iso requires a path (got: ${2:-<missing>})"
+            fi
             ISO="$2"; shift 2 ;;
         --iso=*)
-            ISO="${1#*=}"; shift ;;
+            ISO="${1#*=}"
+            [ -n "$ISO" ] || usage_die "--iso requires a path"
+            shift ;;
         --payload)
-            [ "$#" -ge 2 ] || die "--payload needs a value"
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then
+                usage_die "--payload requires a directory (got: ${2:-<missing>})"
+            fi
             PAYLOAD="$2"; shift 2 ;;
         --payload=*)
-            PAYLOAD="${1#*=}"; shift ;;
+            PAYLOAD="${1#*=}"
+            [ -n "$PAYLOAD" ] || usage_die "--payload requires a directory"
+            shift ;;
         --no-copy)
             COPY_PAYLOAD=0; shift ;;
         -h|--help)
             usage; exit 0 ;;
         *)
-            usage >&2
-            die "unknown argument: $1" ;;
+            usage_die "unknown argument: $1" ;;
     esac
 done
 
-# No-op unless both required flags were supplied.
+# Refuse unless both required flags were supplied.
 if [ -z "$DEVICE" ] || [ "$YES" -ne 1 ]; then
-    usage
-    echo >&2
-    [ -z "$DEVICE" ] && echo "write-usb: refusing to run without --device /dev/sdX" >&2
-    [ "$YES" -ne 1 ] && echo "write-usb: refusing to run without --yes" >&2
+    if [ -z "$DEVICE" ]; then
+        echo "write-usb: ERROR: refusing to run without --device /dev/sdX (try --help)" >&2
+    fi
+    if [ "$YES" -ne 1 ]; then
+        echo "write-usb: ERROR: refusing to run without --yes (try --help)" >&2
+    fi
     exit 2
 fi
 
@@ -91,11 +109,34 @@ case "$DEVICE" in
     /dev/*) ;;
     *) die "--device must be an absolute /dev/... block device path" ;;
 esac
+command -v realpath >/dev/null 2>&1 || die "realpath is required"
+[ -e "$DEVICE" ] || die "$DEVICE does not exist"
+DEVICE="$(realpath -e -- "$DEVICE")" || die "could not resolve $DEVICE"
 [ -b "$DEVICE" ] || die "$DEVICE is not a block device"
 if [ -e "/sys/class/block/$(basename "$DEVICE")/partition" ]; then
     die "$DEVICE is a partition; pass the whole disk (e.g. /dev/sdb, not /dev/sdb1)"
 fi
 [ "$(blockdev --getro "$DEVICE")" = "0" ] || die "$DEVICE is read-only"
+
+# Refuse non-removable, non-USB disks (an unmounted internal disk must not pass).
+DISK_NAME="$(basename "$DEVICE")"
+REMOVABLE="0"
+if [ -r "/sys/block/$DISK_NAME/removable" ]; then
+    REMOVABLE="$(cat "/sys/block/$DISK_NAME/removable" 2>/dev/null || echo 0)"
+fi
+TRANSPORT=""
+if command -v lsblk >/dev/null 2>&1; then
+    TRANSPORT="$(lsblk -dno TRAN "$DEVICE" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+fi
+if [ "$TRANSPORT" != "usb" ] && command -v udevadm >/dev/null 2>&1; then
+    UDEV_BUS="$(udevadm info --query=property --name="$DEVICE" 2>/dev/null | sed -n 's/^ID_BUS=//p' | head -n 1 || true)"
+    if [ -n "$UDEV_BUS" ]; then
+        TRANSPORT="$UDEV_BUS"
+    fi
+fi
+if [ "$REMOVABLE" != "1" ] && [ "$TRANSPORT" != "usb" ]; then
+    die "refusing to overwrite $DEVICE: not a removable/USB device (removable=$REMOVABLE, transport=${TRANSPORT:-unknown})"
+fi
 
 # Refuse the disk hosting /.
 ROOT_SRC="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
@@ -117,20 +158,81 @@ if swapon --show=NAME --noheadings 2>/dev/null | grep -q "^${DEVICE}"; then
     die "refusing to overwrite $DEVICE: it is in use as swap"
 fi
 
+command -v sfdisk >/dev/null 2>&1 || die "sfdisk is required"
+command -v mkfs.vfat >/dev/null 2>&1 || die "mkfs.vfat is required"
+command -v python3 >/dev/null 2>&1 || die "python3 is required"
+command -v lsblk >/dev/null 2>&1 || die "lsblk is required"
+command -v blockdev >/dev/null 2>&1 || die "blockdev is required"
+command -v rsync >/dev/null 2>&1 || command -v cp >/dev/null 2>&1 || die "rsync or cp is required"
+
 [ -f "$ISO" ] || die "ISO not found: $ISO"
+ISO_BYTES="$(stat -c %s -- "$ISO")"
+MIN_ISO_BYTES=$(( 1024 * 1024 ))
+[ "$ISO_BYTES" -ge "$MIN_ISO_BYTES" ] \
+    || die "ISO is too small to be a hybrid image: $ISO ($ISO_BYTES bytes, need at least $MIN_ISO_BYTES)"
+ISO_PTABLE="$(sfdisk -d "$ISO")" \
+    || die "ISO has no parseable hybrid partition table (sfdisk -d failed): $ISO"
+grep -Eq ':[[:space:]]*start=' <<< "$ISO_PTABLE" \
+    || die "ISO hybrid partition table contains no partitions: $ISO"
 if [ "$COPY_PAYLOAD" -eq 1 ]; then
     [ -d "$PAYLOAD" ] || die "payload directory not found: $PAYLOAD (use --no-copy to skip)"
 fi
 
-command -v sfdisk >/dev/null 2>&1 || die "sfdisk is required"
-command -v mkfs.vfat >/dev/null 2>&1 || die "mkfs.vfat is required"
-command -v python3 >/dev/null 2>&1 || die "python3 is required"
-command -v rsync >/dev/null 2>&1 || command -v cp >/dev/null 2>&1 || die "rsync or cp is required"
+# ---------------------------------------------------------------------------
+# Pick partition number: first slot (1..4) free in both MBR and GPT tables.
+# This replaces the old hardcoded partition 3 assumption.
+# ---------------------------------------------------------------------------
+PART_NUM="$(python3 - "$ISO" <<'PY'
+import struct
+import sys
+
+path = sys.argv[1]
+with open(path, 'rb') as f:
+    mbr = f.read(512)
+    if len(mbr) < 512 or mbr[510:512] != b'\x55\xaa':
+        raise SystemExit('ISO has no valid MBR signature')
+    used_mbr = set()
+    for n in range(1, 5):
+        e = mbr[446 + 16 * (n - 1):446 + 16 * n]
+        if any(e):
+            used_mbr.add(n)
+    f.seek(512)
+    hdr = f.read(512)
+    has_gpt = len(hdr) >= 512 and hdr[:8] == b'EFI PART'
+    used_gpt = set()
+    nent = 0
+    if has_gpt:
+        entlba = struct.unpack('<Q', hdr[72:80])[0]
+        nent = struct.unpack('<I', hdr[80:84])[0]
+        entsz = struct.unpack('<I', hdr[84:88])[0]
+        if nent > 4096 or entsz < 128 or entsz > 4096:
+            raise SystemExit('ISO GPT header has implausible entry geometry')
+        f.seek(entlba * 512)
+        arr = f.read(nent * entsz)
+        if len(arr) < nent * entsz:
+            raise SystemExit('ISO GPT entry array is truncated')
+        for i in range(nent):
+            if any(arr[i * entsz:i * entsz + 16]):
+                used_gpt.add(i + 1)
+    for n in range(1, 5):
+        if n in used_mbr:
+            continue
+        if has_gpt and (n in used_gpt or n > nent):
+            continue
+        print(n)
+        break
+    else:
+        raise SystemExit('no free partition slot among MBR/GPT partitions 1..4')
+PY
+)" || die "cannot allocate a free partition slot for MINT_DATA in $ISO"
+case "$PART_NUM" in
+    [1-4]) ;;
+    *) die "unexpected partition number selected: '$PART_NUM'" ;;
+esac
 
 # ---------------------------------------------------------------------------
-# Compute partition 3 start: after the ISO / its last partition, 1 MiB aligned.
+# Compute MINT_DATA start: after the ISO / its last partition, 1 MiB aligned.
 # ---------------------------------------------------------------------------
-ISO_BYTES="$(stat -c %s "$ISO")"
 ISO_SECTORS=$(( (ISO_BYTES + 511) / 512 ))
 MAX_END=0
 while IFS= read -r line; do
@@ -139,7 +241,7 @@ while IFS= read -r line; do
     [ -n "$start" ] && [ -n "$size" ] || continue
     end=$(( start + size ))
     [ "$end" -gt "$MAX_END" ] && MAX_END="$end"
-done < <(sfdisk -d "$ISO" 2>/dev/null | grep -E ':[[:space:]]*start=' || true)
+done < <(printf '%s\n' "$ISO_PTABLE" | grep -E ':[[:space:]]*start=' || true)
 
 END_SECTOR="$ISO_SECTORS"
 [ "$MAX_END" -gt "$END_SECTOR" ] && END_SECTOR="$MAX_END"
@@ -151,20 +253,23 @@ if [ "$DEV_BYTES" -lt "$REQUIRED_BYTES" ]; then
     die "$DEVICE is too small: ${DEV_BYTES} bytes, need at least ${REQUIRED_BYTES} bytes for ISO + MINT_DATA"
 fi
 
-# Partition device node (sdX3, mmcblk0p3, nvme0n1p3, ...).
+# Partition device node for the chosen partition number (sdX3, mmcblk0p3, ...).
 case "$DEVICE" in
-    *[0-9]) PART3="${DEVICE}p3" ;;
-    *)      PART3="${DEVICE}3" ;;
+    *[0-9]) PART_DEV="${DEVICE}p${PART_NUM}" ;;
+    *)      PART_DEV="${DEVICE}${PART_NUM}" ;;
 esac
+
+DISK_INFO="$(lsblk -dno NAME,MODEL,SERIAL,SIZE "$DEVICE" 2>/dev/null | head -n 1 | sed 's/[[:space:]]\+/ /g' || true)"
 
 echo
 info "About to DESTROY all data on: $DEVICE"
+info "  Disk (name/model/serial/size): ${DISK_INFO:-unknown}"
 info "  ISO:              $ISO ($ISO_BYTES bytes, $ISO_SECTORS sectors)"
 info "  Device size:      $DEV_BYTES bytes"
-info "  Partition 3:      start sector $START_SECTOR (1 MiB aligned), type 0x0c"
-info "  MINT_DATA device: $PART3 (mkfs.vfat -F32 -n MINT_DATA)"
+info "  Partition:        $PART_NUM (start sector $START_SECTOR, 1 MiB aligned, type 0x0c)"
+info "  MINT_DATA device: $PART_DEV (mkfs.vfat -F32 -n MINT_DATA)"
 if [ "$COPY_PAYLOAD" -eq 1 ]; then
-    info "  Payload:          $PAYLOAD -> $PART3/"
+    info "  Payload:          $PAYLOAD -> $PART_DEV/"
 else
     info "  Payload:          skipped (--no-copy)"
 fi
@@ -190,27 +295,24 @@ dd if="$ISO" of="$DEVICE" bs=4M conv=fsync status=progress
 sync
 
 # ---------------------------------------------------------------------------
-# 2. Add partition 3 (MBR type 0x0c) after the ISO.
+# 2. Add MINT_DATA partition (MBR type 0x0c + matching GPT entry) after the ISO.
 # ---------------------------------------------------------------------------
-info "Adding partition 3 at sector $START_SECTOR (type 0x0c)"
-blockdev --rereadpt "$DEVICE" 2>/dev/null || true
-udevadm settle 2>/dev/null || true
-
-# --append keeps existing ISO partitions 1 and 2 and adds partition 3.
-if ! printf 'start=%s, type=c\n' "$START_SECTOR" | sfdisk --append --no-reread "$DEVICE"; then
-    die "sfdisk --append failed on $DEVICE"
-fi
-
-# The hybrid ISO also carries a GPT. Extend it with the same partition 3 and
-# move its backup header to the end of the stick; otherwise the kernel may
-# parse GPT and hide partition 3 (or complain about the backup header).
+info "Adding partition $PART_NUM at sector $START_SECTOR (type 0x0c)"
 DEV_TOTAL_SECTORS=$(( DEV_BYTES / 512 ))
-python3 - "$DEVICE" "$START_SECTOR" "$DEV_TOTAL_SECTORS" <<'PY'
-import os, struct, sys, uuid, zlib
+python3 - "$DEVICE" "$START_SECTOR" "$DEV_TOTAL_SECTORS" "$PART_NUM" <<'PY' \
+    || die "failed to add partition $PART_NUM to $DEVICE"
+import os
+import struct
+import sys
+import uuid
+import zlib
 
 dev = sys.argv[1]
 part_start = int(sys.argv[2])
 total_sectors = int(sys.argv[3])
+part_num = int(sys.argv[4])
+if not 1 <= part_num <= 4:
+    raise SystemExit(f'write-usb: ERROR: invalid partition number {part_num}')
 
 fd = os.open(dev, os.O_RDWR)
 try:
@@ -223,57 +325,101 @@ try:
     def pwrite(lba, data):
         return os.pwrite(fd, data, lba * 512)
 
+    def die(msg):
+        raise SystemExit(f'write-usb: ERROR: {msg}')
+
+    def chs(lba):
+        cyl = lba // (255 * 63)
+        if cyl > 1023:
+            return b'\xfe\xff\xff'
+        head = (lba // 63) % 255
+        sec = lba % 63 + 1
+        return bytes((head, ((cyl >> 2) & 0xc0) | sec, cyl & 0xff))
+
+    mbr = bytearray(pread(0, 512))
+    if len(mbr) < 512 or mbr[510:512] != b'\x55\xaa':
+        die('no valid MBR signature on device')
+    entry_off = 446 + 16 * (part_num - 1)
+    if any(mbr[entry_off:entry_off + 16]):
+        die(f'MBR partition slot {part_num} is already in use')
+
     hdr = pread(1, 512)
-    if hdr[:8] != b'EFI PART':
+    has_gpt = len(hdr) >= 512 and hdr[:8] == b'EFI PART'
+    if has_gpt:
+        hsz = struct.unpack('<I', hdr[12:16])[0]
+        h = bytearray(hdr[:hsz])
+        cur, alt, first_usable, last_usable, diskguid, entlba, nent, entsz, entcrc = \
+            struct.unpack('<QQQQ16sQIII', h[24:92])
+        if part_num > nent:
+            die(f'GPT has no entry for partition {part_num} (only {nent} entries)')
+        arr = bytearray(pread(entlba, nent * entsz))
+        idx = part_num - 1
+        if any(arr[idx * entsz:idx * entsz + 16]):
+            die(f'GPT partition entry {part_num} is already in use')
+
+        ent_sectors = (nent * entsz + 511) // 512
+        backup_ent_lba = total_sectors - 1 - ent_sectors
+        backup_hdr_lba = total_sectors - 1
+        # The backup entry array starts at backup_ent_lba, so the last usable
+        # sector is the one immediately before it.
+        new_last_usable = backup_ent_lba - 1
+        if part_start > new_last_usable:
+            die(f'partition start {part_start} is beyond the GPT usable area (last {new_last_usable})')
+        end_lba = ((new_last_usable + 1) // 2048) * 2048 - 1
+        if end_lba < part_start:
+            end_lba = new_last_usable
+
+        typeguid = None
+        for i in range(nent):
+            if any(arr[i * entsz:i * entsz + 16]):
+                typeguid = bytes(arr[i * entsz:i * entsz + 16])
+                break
+        if typeguid is None:
+            # Microsoft basic data GUID, stored in GPT byte order.
+            typeguid = uuid.UUID('ebd0a0a2-b9e5-4433-87c0-68b6b72699c7').bytes_le
+        pguid = uuid.uuid4().bytes_le
+        name = 'MINT_DATA'.encode('utf-16le')
+        if entsz < 56 + len(name):
+            die(f'GPT entry size {entsz} is too small for the partition name')
+        entry = typeguid + pguid + struct.pack('<QQQ', part_start, end_lba, 0) + \
+            name + b'\0' * (entsz - 56 - len(name))
+        arr[idx * entsz:idx * entsz + entsz] = entry
+        entcrc = zlib.crc32(bytes(arr)) & 0xffffffff
+
+        def fix_header(buf, my_lba, alt_lba, entry_lba, last_usable):
+            b = bytearray(buf)
+            struct.pack_into('<QQQQ', b, 24, my_lba, alt_lba, first_usable, last_usable)
+            struct.pack_into('<Q', b, 72, entry_lba)
+            struct.pack_into('<I', b, 88, entcrc)
+            struct.pack_into('<I', b, 16, 0)
+            crc = zlib.crc32(bytes(b[:hsz])) & 0xffffffff
+            struct.pack_into('<I', b, 16, crc)
+            return bytes(b)
+
+        primary = fix_header(h, 1, backup_hdr_lba, entlba, new_last_usable)
+        backup = fix_header(h, backup_hdr_lba, 1, backup_ent_lba, new_last_usable)
+
+        pwrite(entlba, bytes(arr))
+        pwrite(1, primary)
+        pwrite(backup_ent_lba, bytes(arr))
+        pwrite(backup_hdr_lba, backup)
+    else:
         print('write-usb: no GPT header on device; keeping MBR partition table only')
-        raise SystemExit(0)
+        if part_start > total_sectors - 1:
+            die(f'partition start {part_start} is beyond the end of the device')
+        end_lba = total_sectors - 1
 
-    hsz = struct.unpack('<I', hdr[12:16])[0]
-    h = bytearray(hdr[:hsz])
-    cur, alt, first_usable, last_usable, diskguid, entlba, nent, entsz, entcrc = \
-        struct.unpack('<QQQQ16sQIII', h[24:92])
-    arr = bytearray(pread(entlba, nent * entsz))
-    idx = 2
-
-    if any(arr[idx * entsz:idx * entsz + 16]):
-        print('write-usb: GPT already has partition 3')
-        raise SystemExit(0)
-
-    typeguid = bytes(arr[0:16])  # Microsoft basic data, same as ISO partition 1
-    pguid = uuid.uuid4().bytes_le
-    end_lba = ((total_sectors - 34) // 2048) * 2048 - 1
-    if end_lba <= part_start:
-        end_lba = total_sectors - 34
-    name = 'MINT_DATA'.encode('utf-16le')
-    entry = typeguid + pguid + struct.pack('<QQQ', part_start, end_lba, 0) + \
-        name + b'\0' * (72 - len(name))
-    arr[idx * entsz:(idx + 1) * entsz] = entry
-    entcrc = zlib.crc32(bytes(arr)) & 0xffffffff
-
-    ent_sectors = (nent * entsz + 511) // 512
-    backup_ent_lba = total_sectors - 1 - ent_sectors
-    backup_hdr_lba = total_sectors - 1
-    new_last_usable = total_sectors - 34
-
-    def fix_header(buf, my_lba, alt_lba, entry_lba, last_usable):
-        b = bytearray(buf)
-        struct.pack_into('<QQQQ', b, 24, my_lba, alt_lba, first_usable, last_usable)
-        struct.pack_into('<Q', b, 72, entry_lba)
-        struct.pack_into('<I', b, 88, entcrc)
-        struct.pack_into('<I', b, 16, 0)
-        crc = zlib.crc32(bytes(b[:hsz])) & 0xffffffff
-        struct.pack_into('<I', b, 16, crc)
-        return bytes(b)
-
-    primary = fix_header(h, 1, backup_hdr_lba, entlba, new_last_usable)
-    backup = fix_header(h, backup_hdr_lba, 1, backup_ent_lba, new_last_usable)
-
-    pwrite(entlba, bytes(arr))
-    pwrite(1, primary)
-    pwrite(backup_ent_lba, bytes(arr))
-    pwrite(backup_hdr_lba, backup)
+    size_sectors = end_lba - part_start + 1
+    if end_lba > 0xffffffff or size_sectors > 0xffffffff:
+        die('MINT_DATA partition exceeds the 32-bit MBR limit')
+    mbr[entry_off:entry_off + 16] = struct.pack(
+        '<B3sB3sII', 0, chs(part_start), 0x0c, chs(end_lba), part_start, size_sectors)
+    pwrite(0, bytes(mbr))
     os.fsync(fd)
-    print(f'write-usb: GPT extended with partition 3 ({part_start}..{end_lba})')
+    if has_gpt:
+        print(f'write-usb: partition {part_num} added to MBR+GPT ({part_start}..{end_lba})')
+    else:
+        print(f'write-usb: partition {part_num} added to MBR ({part_start}..{end_lba})')
 finally:
     os.close(fd)
 PY
@@ -282,24 +428,24 @@ blockdev --rereadpt "$DEVICE" 2>/dev/null || partprobe "$DEVICE" 2>/dev/null || 
 udevadm settle 2>/dev/null || true
 
 for _ in $(seq 1 20); do
-    [ -b "$PART3" ] && break
+    [ -b "$PART_DEV" ] && break
     sleep 0.5
 done
-[ -b "$PART3" ] || die "partition device $PART3 did not appear after sfdisk"
+[ -b "$PART_DEV" ] || die "partition device $PART_DEV did not appear after partition table update"
 
 # ---------------------------------------------------------------------------
 # 3. Format MINT_DATA FAT32.
 # ---------------------------------------------------------------------------
-info "Creating FAT32 filesystem MINT_DATA on $PART3"
-mkfs.vfat -F32 -n MINT_DATA "$PART3"
+info "Creating FAT32 filesystem MINT_DATA on $PART_DEV"
+mkfs.vfat -F32 -n MINT_DATA "$PART_DEV"
 
 # ---------------------------------------------------------------------------
 # 4. Mount and copy payload/.
 # ---------------------------------------------------------------------------
 if [ "$COPY_PAYLOAD" -eq 1 ]; then
     MNT="$(mktemp -d "${TMPDIR:-/tmp}/mint-data.XXXXXX")"
-    info "Mounting $PART3 at $MNT"
-    mount "$PART3" "$MNT"
+    info "Mounting $PART_DEV at $MNT"
+    mount "$PART_DEV" "$MNT"
     mkdir -p "$MNT/debs" "$MNT/apps" "$MNT/files"
     info "Copying payload from $PAYLOAD"
     # FAT32 has no symlinks/permissions: dereference symlinks, don't copy modes.
@@ -315,5 +461,5 @@ if [ "$COPY_PAYLOAD" -eq 1 ]; then
 fi
 
 sync
-info "Done. Device $DEVICE now has: partition 1/2 (ISO), partition 3 (MINT_DATA)."
+info "Done. Device $DEVICE now has: ISO partitions 1/2 and partition $PART_NUM (MINT_DATA)."
 info "Note: the ISO runs from partition 1/2; MINT_DATA is mounted by label at install time."

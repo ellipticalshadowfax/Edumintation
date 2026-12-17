@@ -3,17 +3,21 @@
 # Per-machine answers (target disk, hostname, user, secret) are written by
 # preinstall.sh from partman/early_command; the placeholders below are replaced there.
 
-# Locale, keyboard, timezone (offline install: do not attempt NTP/GeoIP)
+# ---------------------------------------------------------------------------
+# SITE SETTINGS - EDIT ME for your site (locale, keyboard layout, timezone).
+# preinstall.sh overwrites the account/secret/auto-login/netcfg answers below,
+# but these site settings are used as-is.
+# ---------------------------------------------------------------------------
 d-i debian-installer/locale string en_US
 d-i console-setup/ask_detect boolean false
 d-i keyboard-configuration/layoutcode string us
 d-i keyboard-configuration/xkb-keymap select us
 d-i clock-setup/utc boolean true
 d-i clock-setup/ntp boolean false
+# EDIT ME: site timezone
 d-i time/zone string America/Chicago
 
-# Mint installer extras / bypass "Multimedia codecs" prompt
-d-i apt-setup/extras boolean true
+# Bypass "Multimedia codecs" prompt
 ubiquity ubiquity/use_nonfree boolean true
 
 # Disk chooser, erase confirmation, NIC driver warning and user form run before
@@ -21,8 +25,7 @@ ubiquity ubiquity/use_nonfree boolean true
 # grub-installer/bootdev plus the passwd/netcfg answers via debconf.
 d-i partman/early_command string /cdrom/preseed/preinstall.sh
 
-# Wipe existing RAID/LVM metadata and auto-partition the selected disk (atomic recipe)
-d-i partman-md/device_remove_md boolean true
+# Wipe existing LVM metadata and auto-partition the selected disk (atomic recipe)
 d-i partman-lvm/device_remove_lvm boolean true
 d-i partman-lvm/confirm boolean true
 d-i partman-lvm/confirm_nooverwrite boolean true
@@ -32,7 +35,6 @@ d-i partman-partitioning/confirm_write_new_label boolean true
 d-i partman/choose_partition select finish
 d-i partman/confirm_nooverwrite boolean true
 d-i partman/confirm boolean true
-d-i partman-md/confirm boolean true
 
 # Placeholders: overwritten by preinstall.sh. Invalid values are intentional so
 # that if preinstall.sh fails to run, Ubiquity cannot silently auto-pick a disk
@@ -43,14 +45,19 @@ d-i passwd/user-fullname string __preinstall_required__
 d-i passwd/username string __preinstall_required__
 d-i passwd/user-password string __preinstall_required__
 d-i passwd/user-password-again string __preinstall_required__
+# preinstall.sh overwrites auto-login, allow-weak and allow-empty at runtime.
+# allow-weak=true avoids debconf rejecting the operator's chosen password;
+# allow-empty=false prevents Ubiquity from silently creating a passwordless
+# account if preinstall.sh fails.  auto-login stays disabled.
 d-i user-setup/allow-password-weak boolean true
 d-i user-setup/allow-password-empty boolean false
 d-i passwd/auto-login boolean false
 d-i netcfg/get_hostname string __preinstall_required__
+# Empty domain = no DNS domain; preinstall.sh also writes "" for this key so
+# netcfg never asks the operator for a domain.
 d-i netcfg/get_domain string
 
 # Offline post-install provisioning runs after installation; reboot happens only
 # after provision.sh returns success.
 ubiquity ubiquity/success_command string /cdrom/preseed/provision.sh
-d-i ubiquity/summary note
 ubiquity ubiquity/reboot boolean true
