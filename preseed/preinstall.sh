@@ -70,12 +70,35 @@ locate_debconf_helpers() {
     return 1
 }
 
+# Set one value over the inherited d-i debconf channel (confmodule).  The
+# value is fed to the child over fd 5 so it never appears in any child's argv
+# (world-readable /proc/<pid>/cmdline), while the child's stdin stays free
+# for debconf's reply channel; fd 3 is already the request channel because
+# DEBCONF_REDIR is inherited set.
+set_debconf_channel() {
+    local key="$1" value="$2"
+    sh -c '
+        . /usr/share/debconf/confmodule
+        _v=$(cat <&5)
+        db_set "$1" "$_v"
+    ' sh "$key" 5< <(printf '%s' "$value") >>"$LOG" 2>&1
+}
+
 set_debconf_pipe() {
     local key="$1" value="$2" type="${3:-string}" reply code
+    if [ -n "${DEBIAN_HAS_FRONTEND:-}" ] && [ -n "${DEBCONF_REDIR:-}" ]; then
+        if set_debconf_channel "$key" "$value"; then
+            sh -c '. /usr/share/debconf/confmodule; db_fset "$1" seen true' sh "$key" >>"$LOG" 2>&1 || true
+            return 0
+        fi
+        log "ERROR: failed to set debconf key $key over the installer channel"
+        return 1
+    fi
+    # No frontend in the environment (manual run): talk to the database
+    # directly; this only works while no Ubiquity process holds the lock.
     reply="$(printf 'SET %s %s\n' "$key" "$value" | debconf-communicate ubiquity 2>>"$LOG")"
     code="${reply%% *}"
     if [ "${code:-}" != "0" ]; then
-        # Last-resort fallback (only works when the debconf db is lock-free).
         if ! printf 'ubiquity %s %s %s\n' "$key" "$type" "$value" | debconf-set-selections 2>>"$LOG"; then
             log "ERROR: failed to set debconf key $key"
             return 1
@@ -325,7 +348,7 @@ choose_disk() {
         selected="$(trim "$selected")"
         if [ -z "$selected" ]; then
             zenity --error --title "No Disk Selected" --width 420 \
-                --text "Please select exactly one disk, or press Cancel to abort the installation." >/dev/null 2>&1 || true
+                --text "Please select exactly one disk, or press Cancel to abort the installation.\n\nDetails: /tmp/preinstall.log (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
             continue
         fi
         if idx="$(disk_index "$selected")"; then
@@ -339,7 +362,7 @@ choose_disk() {
         fi
         log "Unexpected disk selection string: '$selected'"
         zenity --error --title "Invalid Disk Selection" --width 420 \
-            --text "The selected disk was not in the list of internal disks. Please select again." >/dev/null 2>&1 || true
+            --text "The selected disk was not in the list of internal disks. Please select again.\n\nDetails: /tmp/preinstall.log (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
     done
 }
 
@@ -442,7 +465,7 @@ collect_identity() {
 
     while :; do
         out="$(zenity --forms --title "Machine Details" --width 540 --separator="$sep" \
-            --text "Enter this machine's details. Auto-login stays disabled.\nAdmin username: lowercase first, then a-z, 0-9, '-' or '_' (max 32). Hostname: letters, digits, dots, hyphens (1-63).\nRestricted learner: second login with no admin rights and a read-only shared folder; username must differ from the admin username and follows the same rules." \
+            --text "Enter this machine's details. Auto-login stays disabled.\nAdmin user: lowercase first, then a-z 0-9 - _ (max 32).\nHostname: letters, digits, dots, hyphens (1-63 chars).\nRestricted learner: separate login, no admin rights,\nread-only shared folder; username differs from admin,\nsame rules as admin username." \
             --add-entry="Hostname" \
             --add-entry="Full name" \
             --add-entry="Admin username" \
@@ -467,7 +490,7 @@ collect_identity() {
 
         errors=()
         if ! valid_hostname "$hostname"; then
-            errors+=("Hostname is invalid (1-63 chars; letters, digits, dots, hyphens; no leading/trailing hyphen or dot; no consecutive dots).")
+            errors+=("Hostname invalid. Use 1-63 letters, digits, dots or\nhyphens; no leading/trailing '-' or '.', no '..'.")
         fi
         if [ -z "$fullname" ]; then
             errors+=("Full name must not be empty.")
@@ -475,7 +498,7 @@ collect_identity() {
             errors+=("Full name must not contain control characters.")
         fi
         if ! valid_username "$username"; then
-            errors+=("Admin username is invalid (must start with a lowercase letter; lowercase letters, digits, hyphens, underscores only; max 32 chars; not a reserved system name).")
+            errors+=("Admin username invalid. Start with a lowercase letter;\nthen a-z, 0-9, '-' or '_'; max 32; not a system name.")
         fi
         if [ -z "$pw1" ]; then
             errors+=("Admin password must not be empty.")
@@ -485,7 +508,7 @@ collect_identity() {
             errors+=("The two admin password entries do not match.")
         fi
         if ! valid_username "$second_username"; then
-            errors+=("Restricted learner username is invalid (must start with a lowercase letter; lowercase letters, digits, hyphens, underscores only; max 32 chars; not a reserved system name).")
+            errors+=("Restricted learner username invalid. Start with a\nlowercase letter; then a-z, 0-9, '-' or '_'; max 32;\nnot a system name.")
         elif [ "$second_username" = "$username" ]; then
             errors+=("Restricted learner username must differ from the admin username.")
         fi
@@ -506,6 +529,8 @@ collect_identity() {
             for e in "${errors[@]}"; do
                 printf -- '- %s\n' "$(escape_pango "$e")"
             done
+            printf '\nNothing has been written to disk yet.\n'
+            printf 'Details: /tmp/preinstall.log (console: Ctrl+Alt+F2).\n'
         } > /tmp/preinstall-form-errors.txt
         zenity --error --title "Invalid Machine Details" --width 620 \
             --text "$(cat /tmp/preinstall-form-errors.txt)" >/dev/null 2>&1 || true
@@ -528,22 +553,24 @@ collect_identity() {
 # root-only file on tmpfs for provision.sh to read from the live environment.
 write_second_user_file() {
     local dir=/run/mint-autoinstall old_umask
-    mkdir -p "$dir" || return 1
-    chmod 0700 "$dir" || return 1
+    mkdir -p "$dir" || { log "ERROR: could not create $dir"; return 1; }
+    chmod 0700 "$dir" || { log "ERROR: could not chmod 0700 $dir"; return 1; }
     old_umask="$(umask)"
     umask 077
     if ! printf '%s\n%s\n' "$TARGET_SECOND_USERNAME" "$TARGET_SECOND_SECRET2" > "$dir/second-user"; then
         umask "$old_umask"
+        log "ERROR: could not write $dir/second-user"
         return 1
     fi
     umask "$old_umask"
-    chmod 0600 "$dir/second-user" || return 1
+    chmod 0600 "$dir/second-user" || { log "ERROR: could not chmod 0600 $dir/second-user"; return 1; }
     log "Wrote restricted learner credentials to $dir/second-user (username=$TARGET_SECOND_USERNAME)"
     return 0
 }
 
 write_debconf_values() {
-    local failed=0 got_disk got_boot got_user got_host key
+    local failed=0 got_disk got_boot got_user got_host
+    local got_sec1 got_sec2 sec_key
     set_debconf partman-auto/disk "$TARGET_DISK" string || failed=1
     set_debconf grub-installer/bootdev "$TARGET_DISK" string || failed=1
     set_debconf passwd/user-fullname "$TARGET_FULLNAME" string || failed=1
@@ -566,6 +593,27 @@ write_debconf_values() {
         log "debconf verification failed: disk='$got_disk' bootdev='$got_boot' user='$got_user' host='$got_host'"
         return 1
     fi
+
+    # Verify the secret answers round-tripped.  NEVER log the values: only the
+    # key name and the failure kind.
+    sec_key="passwd/user-password"
+    got_sec1="$(get_debconf "$sec_key" || true)"
+    if [ -z "$got_sec1" ]; then
+        log "debconf verification failed: $sec_key empty"
+        return 1
+    elif [ "$got_sec1" != "$TARGET_SECRET1" ]; then
+        log "debconf verification failed: $sec_key value mismatch"
+        return 1
+    fi
+    got_sec2="$(get_debconf "${sec_key}-again" || true)"
+    if [ -z "$got_sec2" ]; then
+        log "debconf verification failed: ${sec_key}-again empty"
+        return 1
+    elif [ "$got_sec2" != "$TARGET_SECRET2" ]; then
+        log "debconf verification failed: ${sec_key}-again value mismatch"
+        return 1
+    fi
+    unset got_sec1 got_sec2
     return 0
 }
 
@@ -588,7 +636,7 @@ main() {
     collect_disks "$boot_disk"
     if [ "${#DISK_DEVS[@]}" -eq 0 ]; then
         zenity --error --title "No Internal Disks Detected" --width 520 \
-            --text "No internal disks were found for installation.\n\nMake sure the disk controller is set to AHCI (not RAID) in the firmware setup, then reboot and try again." >/dev/null 2>&1 || true
+            --text "No internal disks were found for installation.\n\nMake sure the disk controller is set to AHCI (not RAID) in the firmware setup, then reboot and try again.\n\nDetails: /tmp/preinstall.log (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
         abort_install "No internal disks detected"
     fi
 
@@ -599,7 +647,7 @@ main() {
 
     if ! write_second_user_file; then
         zenity --error --title "Failed to Save Restricted Learner" --width 520 \
-            --text "The restricted learner's login could not be saved. Setup stopped before any disk was modified.\n\nDetails: could not write /run/mint-autoinstall/second-user." >/dev/null 2>&1 || true
+            --text "The restricted learner's login could not be saved. Setup stopped before any disk was modified.\n\nDetails: could not write /run/mint-autoinstall/second-user; see /tmp/preinstall.log (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
         abort_install "Failed to write second user credentials"
     fi
 

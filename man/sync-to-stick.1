@@ -1,0 +1,179 @@
+.TH SYNC-TO-STICK 1 "2026-12-17" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+sync\-to\-stick.sh \- copy staged changes onto a mounted MINT_DATA partition in place
+.SH SYNOPSIS
+.B sync\-to\-stick.sh
+.RB [ \-\-mount " PATH" ]
+.RB [ \-\-staging " DIR" ]
+.RB [ \-\-no\-debs ]
+.RB [ \-\-dry\-run ]
+.RB [ \-\-yes | \-y ]
+.SH DESCRIPTION
+.B sync\-to\-stick.sh
+copies staged changes from
+.I staging/
+onto the mounted
+.B MINT_DATA
+partition in place. No formatting and no ISO writes are performed. The script
+verifies that the target is a vfat filesystem labelled
+.BR MINT_DATA ,
+prints a summary of what it will copy, and prompts
+.B Proceed? [y/N]
+on a terminal (or requires
+.B \-\-yes
+when standard input is not a TTY).
+.PP
+The sync is in\-place:
+.I staging/files/
+goes to
+.IR MINT_DATA/files/ ,
+.I staging/shared/
+to
+.IR MINT_DATA/shared/ ,
+.I staging/apps/<app>/
+to
+.IR MINT_DATA/apps/<app>/ ,
+and
+.I staging/debs/
+is dependency\-resolved online on the build host and added to
+.IR MINT_DATA/debs/
+plus
+.IR extra\-packages.txt .
+Symlinks are dereferenced
+.RB ( "rsync \-L" )
+so linked folders become real files on FAT32.
+.B \-\-delete
+is used for
+.IR files/ ,
+.I shared/
+and
+.I apps/
+directories, so files removed from staging are removed from the stick. An
+empty
+.I staging/files/
+skips the files sync entirely, so removing all files from staging does not
+propagate removals to the stick.
+.PP
+Changes apply on the next install. A preseed change still requires rebuilding
+the ISO and writing the stick again.
+.SH OPTIONS
+.TP
+.BI \-\-mount " PATH"
+.B MINT_DATA
+mount point. The default is
+.I /media/$USER/MINT_DATA
+or the partition is auto\-mounted with
+.B udisksctl
+if present.
+.TP
+.BI \-\-staging " DIR"
+Staging directory. The default is
+.I staging/
+in the repository root (also settable with
+.BR STAGING ).
+.TP
+.B \-\-no\-debs
+Skip
+.I .deb
+dependency resolution and repository sync.
+.TP
+.B \-\-dry\-run
+Show what would be copied and change nothing.
+.TP
+.BR \-\-yes ", " \-y
+Skip the interactive
+.B Proceed? [y/N]
+confirmation (required when standard input is not a TTY).
+.TP
+.BR \-h ", " \-\-help
+Show usage and exit.
+.SH ENVIRONMENT
+.TP
+.BR STAGING " (default: " "<repo>/staging" ")"
+Staging directory when
+.B \-\-staging
+is not given.
+.SH SAFETY
+The script refuses to run unless the staging directory exists, the mount point
+is mounted, it looks like
+.B MINT_DATA
+(contains
+.I debs/
+and
+.IR files/ ),
+and its filesystem is vfat labelled
+.BR MINT_DATA .
+It never formats a device or writes an ISO.
+.B \-\-delete
+removes files on the stick that are no longer present in the corresponding
+staging directory. Run with
+.B \-\-dry\-run
+first to preview changes.
+.SH FILES
+.TP
+.I staging/
+Staging tree containing the
+.IR files/ ,
+.IR shared/ ,
+.IR debs/
+and
+.I apps/
+subdirectories.
+.TP
+.I /media/$USER/MINT_DATA
+Default mount point.
+.TP
+.I <MINT_DATA>/extra\-packages.txt
+Package names for drop\-in
+.I .deb
+files, read by
+.B provision.sh
+on the next install.
+.SH EXIT STATUS
+.TP
+.B 0
+Sync completed (or help shown, or dry run completed).
+.TP
+.B 1
+Error: staging directory missing, MINT_DATA not mounted or not a vfat
+filesystem labelled
+.BR MINT_DATA ,
+aborted, or a copy failed.
+.TP
+.B 2
+Invalid command\-line usage or missing option value.
+.SH EXAMPLES
+Mount the stick and sync with the default staging directory:
+.PP
+.nf
+udisksctl mount -b /dev/disk/by-label/MINT_DATA
+scripts/sync-to-stick.sh
+.fi
+.PP
+Preview a sync without changing the stick:
+.PP
+.nf
+scripts/sync-to-stick.sh --staging /path/to/staging --dry-run
+.fi
+.PP
+Sync to an explicit mount point and skip the
+.I .deb
+repository update:
+.PP
+.nf
+scripts/sync-to-stick.sh --mount /media/$USER/MINT_DATA --no-debs
+.fi
+.PP
+Non\-interactive sync:
+.PP
+.nf
+scripts/sync-to-stick.sh --yes
+.fi
+.SH SEE ALSO
+.BR write\-usb (1),
+.BR refresh\-payload (1),
+.BR mint\-autoinstall (7),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

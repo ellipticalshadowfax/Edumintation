@@ -1,0 +1,117 @@
+.TH MINT-DRIVER-CHECK 1 "2026-12-17" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+mint\-driver\-check.sh \- report NIC/GPU driver status on an installed Linux Mint system
+.SH SYNOPSIS
+.B mint\-driver\-check.sh
+.RB [ \-\-report | \-\-check | \-\-install ]
+.RB [ \-\-yes | \-y ]
+.SH DESCRIPTION
+.B mint\-driver\-check.sh
+reports network and GPU driver status on an installed Linux Mint system. It
+checks PCI device drivers (NIC and GPU classes via
+.BR lspci )
+for devices without a bound kernel driver, looks for firmware load errors in
+.BR dmesg ,
+and shows
+.B ubuntu\-drivers
+device information and installed/available firmware packages
+.RB ( linux\-firmware ,
+.BR intel\-microcode ,
+.BR amd64\-microcode ).
+.PP
+With no flags, it reports first, then offers to install drivers and firmware if
+missing drivers or firmware issues are found, a network connection is
+available, and it is run as root. With
+.B \-\-report
+or
+.B \-\-check
+it only reports and never prompts or installs. With
+.B \-\-install
+it installs immediately and requires root; it runs
+.B ubuntu\-drivers install
+(installing
+.B ubuntu\-drivers\-common
+if needed) and installs
+.B linux\-firmware
+plus missing microcode packages when APT candidates are available.
+.PP
+The installer's preinstall warning recommends running this script after
+install when a NIC or GPU had no kernel driver bound. Provisioning installs the
+script at
+.IR /usr/local/bin/mint\-driver\-check\.sh .
+.SH OPTIONS
+.TP
+.BR \-\-report ", " \-\-check
+Report only; never prompt or install.
+.TP
+.B \-\-install
+Install drivers/firmware immediately. Requires root. Skips confirmation, so
+.B \-\-yes
+is a no\-op with
+.BR \-\-install .
+.TP
+.BR \-\-yes ", " \-y
+Skip the confirmation prompt in the default offer flow. Has no effect with
+.BR \-\-report ,
+.BR \-\-check
+or
+.BR \-\-install .
+.TP
+.BR \-\-help ", " \-h
+Show help and exit.
+.SH SAFETY
+Reporting does not change the system. Installing runs
+.B ubuntu\-drivers
+and
+.BR apt\-get
+as root and needs network access; it may change kernel modules or microcode,
+and prints a recommendation to reboot when changes were applied. In the
+default flow it asks for confirmation before installing. Without root it
+prints the summary and tells you to run
+.B sudo /usr/local/bin/mint\-driver\-check.sh \-\-install
+instead.
+.SH FILES
+.TP
+.I /usr/local/bin/mint\-driver\-check.sh
+Installed location on the target system (copied by
+.BR provision.sh ).
+.TP
+.I preseed/mint-driver-check.sh
+Source copy in the repository and in the ISO
+.IR /preseed/ .
+.SH EXIT STATUS
+.TP
+.B 0
+Report completed, or default flow completed without an install attempt (no
+issues, not root, no network, or declined), or help shown.
+.TP
+.B 1
+Installation attempted and one or more driver/firmware operations failed.
+.TP
+.B 2
+Unknown option.
+.SH EXAMPLES
+Report only and exit:
+.PP
+.nf
+sudo /usr/local/bin/mint-driver-check.sh --report
+.fi
+.PP
+Install drivers and firmware immediately on the installed system:
+.PP
+.nf
+sudo /usr/local/bin/mint-driver-check.sh --install
+.fi
+.PP
+Show help:
+.PP
+.nf
+/usr/local/bin/mint-driver-check.sh --help
+.fi
+.SH SEE ALSO
+.BR mint\-autoinstall (7),
+.BR build\-iso (1),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

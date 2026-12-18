@@ -1,0 +1,172 @@
+.TH REFRESH-PAYLOAD 1 "2026-12-17" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+refresh\-payload.sh \- build the offline MINT_DATA payload (local APT repo, apps, files)
+.SH SYNOPSIS
+.B refresh\-payload.sh
+.RI [ options ]
+.RI [ extra\-package " ... ]"
+.SH DESCRIPTION
+.B refresh\-payload.sh
+builds the offline
+.B MINT_DATA
+payload for the Linux Mint 22.3 autoinstall on the build host. It:
+.IP \(bu 2
+resolves and downloads the full APT dependency closure for the packages in
+.I config/packages.list
+(plus any extra packages or dropped
+.IR .deb " files) into " payload/debs/
+using a throwaway, root\-less APT state on the build host;
+.IP \(bu 2
+regenerates
+.I payload/debs/Packages.gz
+with
+.BR dpkg\-scanpackages ;
+.IP \(bu 2
+downloads the latest stable FreeCAD x86_64 AppImage, the pinned PrusaSlicer
+2.8.1 official AppImage and the Calibre x86_64 tarball into
+.IR payload/apps/ ,
+with README files recording URL, version and sha256;
+.IP \(bu 2
+unpacks the Verdad AppImage zip into
+.IR payload/apps/verdad/ ;
+.IP \(bu 2
+mirrors
+.I ~/.sword
+into
+.I payload/files/.sword/
+when present.
+.PP
+It is safe to re\-run: existing downloads are reused and
+.I Packages.gz
+is rebuilt. Internet access is required on the build host. The default refresh
+requires the Verdad zip at
+.IR assets/verdad\-linux\-x86_64\.zip
+(or
+.BR VERDAD_ZIP );
+use
+.B \-\-skip\-apps
+only for a basic repository\-only build, which leaves the Verdad, FreeCAD,
+PrusaSlicer and Calibre payloads absent (provisioning then fails on the missing
+apps).
+.SH OPTIONS
+.TP
+.BI \-\-deb " PATH"
+Add a local
+.I .deb
+to
+.I payload/debs
+and pull its missing dependencies. May be given more than once. Must be an
+amd64 package.
+.TP
+.B \-\-skip\-apps
+Skip FreeCAD, Calibre and Verdad downloads (APT repository only).
+.TP
+.B \-\-skip\-files
+Skip copying
+.IR ~/.sword .
+.TP
+.BR \-h ", " \-\-help
+Show help and exit.
+.PP
+Any remaining positional arguments are extra package names to resolve into the
+local repository alongside the packages in the configuration file.
+.SH ENVIRONMENT
+.TP
+.BR CONFIG_FILE " (default: " "<repo>/config/packages.list" ")"
+Package list file containing package names and build\-host APT sources.
+.TP
+.BR PAYLOAD_DIR " (default: " "<repo>/payload" ")"
+Payload output directory.
+.TP
+.BR SCRATCH_DIR " (default: " "${XDG_CACHE_HOME:-$HOME/.cache}/mint\-autoinstall" ")"
+Scratch and cache directory used during the refresh.
+.TP
+.BR APT_STATE " (default: " "$SCRATCH_DIR/mint\-payload\-apt" ")"
+Throwaway APT state directory.
+.TP
+.BR SWORD_SRC " (default: " "~/.sword" ")"
+SWORD data source directory mirrored into
+.IR payload/files/.sword/ .
+.TP
+.BR VERDAD_ZIP " (default: " "<repo>/assets/verdad\-linux\-x86_64\.zip" ")"
+Verdad AppImage zip input.
+.SH FILES
+.TP
+.I config/packages.list
+Package list and build\-host APT source lines.
+.TP
+.I payload/debs/
+Local APT repository: downloaded
+.I .deb
+packages plus
+.I Packages.gz
+.
+.TP
+.I payload/apps/
+Downloaded AppImages and tarballs, with per\-app README and sha256 files.
+.TP
+.I payload/files/
+User files to copy into the admin home, including mirrored
+.I .sword/
+.
+.TP
+.I assets/verdad\-linux\-x86_64\.zip
+Default Verdad AppImage zip (gitignored; required unless overridden or
+.B \-\-skip\-apps
+is used).
+.SH EXIT STATUS
+.TP
+.B 0
+Payload refreshed (or help shown).
+.TP
+.B 1
+Error: missing required tool or configuration, invalid
+.BR \-\-deb ,
+download or dependency closure failure, or missing Verdad zip.
+.TP
+.B 2
+Invalid command\-line usage.
+.SH EXAMPLES
+Full payload refresh using the Verdad zip from
+.I assets/
+:
+.PP
+.nf
+scripts/refresh-payload.sh
+.fi
+.PP
+Refresh with an explicit Verdad zip path:
+.PP
+.nf
+VERDAD_ZIP=/path/to/verdad-linux-x86_64.zip scripts/refresh-payload.sh
+.fi
+.PP
+Repository\-only refresh for a basic build:
+.PP
+.nf
+scripts/refresh-payload.sh --skip-apps --skip-files
+.fi
+.PP
+Add extra packages or a dropped
+.I .deb
+:
+.PP
+.nf
+scripts/refresh-payload.sh --skip-apps --skip-files extra-pkg
+scripts/refresh-payload.sh --deb /path/to/local.deb
+.fi
+.PP
+Show help:
+.PP
+.nf
+scripts/refresh-payload.sh --help
+.fi
+.SH SEE ALSO
+.BR build\-iso (1),
+.BR write\-usb (1),
+.BR sync\-to\-stick (1),
+.BR mint\-autoinstall (7),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

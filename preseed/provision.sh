@@ -54,6 +54,7 @@ PKGS=(
     dict-gcide
     goldendict-ng
     goldendict-wordnet
+    wordnet
     gimp
     network-manager-openvpn
     network-manager-openvpn-gnome
@@ -71,6 +72,7 @@ PKGS=(
     step
     solfege
     kbruch
+    kgeography
     dia
     # CoMaps Qt6 runtime dependencies
     libqt6core6t64
@@ -163,7 +165,11 @@ restore_network_sources() {
         fi
         mkdir -p "$(dirname "$target")" 2>/dev/null || true
         if [ ! -e "$target" ]; then
-            mv -f "$f" "$target" >>"$LOG" 2>&1 || { shopt -u nullglob dotglob; return 1; }
+            if ! mv -f "$f" "$target" >>"$LOG" 2>&1; then
+                log "ERROR: Could not restore APT source $f to $target"
+                shopt -u nullglob dotglob
+                return 1
+            fi
         else
             rm -f "$f" 2>/dev/null || true
         fi
@@ -174,7 +180,10 @@ restore_network_sources() {
 }
 
 cleanup_env() {
-    rm -f "$LOCAL_LIST" "$SECOND_USER_FILE" 2>/dev/null || true
+    # Keep $SECOND_USER_FILE across failed attempts and operator stop so Retry
+    # and a fresh /cdrom/preseed/provision.sh run from a console can still read
+    # the restricted-learner credentials. main() deletes it only on success.
+    rm -f "$LOCAL_LIST" 2>/dev/null || true
     restore_network_sources || true
 
     if mountpoint -q "$PAYLOAD_MNT" 2>/dev/null; then
@@ -207,9 +216,10 @@ cleanup_env() {
 ensure_target_binds() {
     local d
     for d in dev dev/pts sys proc run; do
-        mkdir -p "$TARGET/$d" || return 1
+        mkdir -p "$TARGET/$d" || { fail "Could not create bind-mount point $TARGET/$d"; return 1; }
         if ! mountpoint -q "$TARGET/$d" 2>/dev/null; then
-            mount --bind "/$d" "$TARGET/$d" >>"$LOG" 2>&1 || return 1
+            mount --bind "/$d" "$TARGET/$d" >>"$LOG" 2>&1 \
+                || { fail "Could not bind-mount /$d onto $TARGET/$d"; return 1; }
             log "Bind-mounted /$d -> $TARGET/$d"
         fi
     done
@@ -244,7 +254,7 @@ mount_mint_data() {
         DATA_MOUNTED_BY_US=0
         log "Using existing MINT_DATA mount at $DATA_MNT"
     else
-        mkdir -p "$DATA_MNT" || return 1
+        mkdir -p "$DATA_MNT" || { fail "Could not create MINT_DATA mount point $DATA_MNT"; return 1; }
         if ! mountpoint -q "$DATA_MNT" 2>/dev/null; then
             if ! mount -t vfat -o ro,uid=0,gid=0,utf8=1 "$dev" "$DATA_MNT" >>"$LOG" 2>&1; then
                 fail "Could not mount $dev at $DATA_MNT"
@@ -279,7 +289,7 @@ find_target_user() {
 
 copy_user_files() {
     local home="$TARGET/home/$TARGET_USER"
-    mkdir -p "$home" || return 1
+    mkdir -p "$home" || { fail "Could not create admin home directory $home"; return 1; }
     if [ -d "$DATA_MNT/files" ]; then
         log "Copying $DATA_MNT/files/ into /home/$TARGET_USER"
         run_cmd cp -a "$DATA_MNT/files/." "$home/" || { fail "Failed to copy files/ into /home/$TARGET_USER"; return 1; }
@@ -310,14 +320,15 @@ copy_user_files() {
 # ---------------------------------------------------------------------------
 disable_network_sources() {
     local f base backup_target
-    mkdir -p "$SRC_BACKUP" || return 1
+    mkdir -p "$SRC_BACKUP" || { fail "Could not create APT sources backup directory $SRC_BACKUP"; return 1; }
     rm -f "$LOCAL_LIST" 2>/dev/null || true
 
     if [ -e "$TARGET/etc/apt/sources.list" ]; then
         if [ -e "$SRC_BACKUP/sources.list" ]; then
             rm -f "$TARGET/etc/apt/sources.list" 2>/dev/null || true
         else
-            mv -f "$TARGET/etc/apt/sources.list" "$SRC_BACKUP/sources.list" >>"$LOG" 2>&1 || return 1
+            mv -f "$TARGET/etc/apt/sources.list" "$SRC_BACKUP/sources.list" >>"$LOG" 2>&1 \
+                || { fail "Could not back up $TARGET/etc/apt/sources.list to $SRC_BACKUP/sources.list"; return 1; }
         fi
     fi
 
@@ -330,7 +341,11 @@ disable_network_sources() {
         if [ -e "$backup_target" ]; then
             rm -f "$f" 2>/dev/null || true
         else
-            mv -f "$f" "$backup_target" >>"$LOG" 2>&1 || { shopt -u nullglob; return 1; }
+            if ! mv -f "$f" "$backup_target" >>"$LOG" 2>&1; then
+                shopt -u nullglob
+                fail "Could not back up APT source $f to $backup_target"
+                return 1
+            fi
         fi
     done
     shopt -u nullglob
@@ -348,13 +363,13 @@ apt_local_stage() {
 
     disable_network_sources || { fail "Failed to disable network APT sources"; return 1; }
 
-    mkdir -p "$PAYLOAD_MNT" || return 1
+    mkdir -p "$PAYLOAD_MNT" || { fail "Could not create payload mount point $PAYLOAD_MNT"; return 1; }
     if ! mountpoint -q "$PAYLOAD_MNT" 2>/dev/null; then
         mount --bind "$DATA_MNT" "$PAYLOAD_MNT" >>"$LOG" 2>&1 || { fail "Failed to bind-mount payload at $PAYLOAD_MNT"; return 1; }
     fi
-    mkdir -p "$TARGET/etc/apt/sources.list.d" || return 1
-    printf 'deb [trusted=yes] file:/opt/mint-autoinstall/debs ./' > "$LOCAL_LIST" || { fail "Could not write local APT source"; return 1; }
-    printf '\n' >> "$LOCAL_LIST"
+    mkdir -p "$TARGET/etc/apt/sources.list.d" || { fail "Could not create $TARGET/etc/apt/sources.list.d"; return 1; }
+    printf 'deb [trusted=yes] file:/opt/mint-autoinstall/debs ./' > "$LOCAL_LIST" || { fail "Could not write local APT source $LOCAL_LIST"; return 1; }
+    printf '\n' >> "$LOCAL_LIST" || { fail "Could not append newline to local APT source $LOCAL_LIST"; return 1; }
     log "Local APT source written: $LOCAL_LIST"
 
     # Repair any half-configured dpkg state from a previous interrupted attempt.
@@ -419,7 +434,7 @@ apt_local_stage() {
 
     # Remove temporary local source and lists; restore the target's network sources.
     rm -f "$LOCAL_LIST" 2>/dev/null || true
-    restore_network_sources || { fail "Failed to restore network APT sources"; return 1; }
+    restore_network_sources || { fail "Failed to restore network APT sources from $SRC_BACKUP"; return 1; }
     rm -rf "$TARGET/var/lib/apt/lists"/* 2>/dev/null || true
     rm -f "$TARGET"/var/cache/apt/archives/*.deb 2>/dev/null || true
     chroot "$TARGET" apt-get clean >>"$LOG" 2>&1 || true
@@ -616,7 +631,7 @@ create_restricted_user() {
             fail "Account '$RESTRICTED_USER' already exists but was not created by this installer (marker $marker missing or does not match)"
             return 1
         fi
-        log "Restricted learner $RESTRICTED_USER already exists; re-applying groups/«redacted:secret-source» (idempotent retry)"
+        log "Restricted learner $RESTRICTED_USER already exists; re-applying groups and credentials (idempotent retry)"
         # Replace supplementary groups exactly (no -a) so forbidden groups
         # cannot linger from a previous/foreign account configuration.
         run_cmd chroot "$TARGET" usermod -g users -G "$ALLOWED_RESTRICTED_GROUPS" "$RESTRICTED_USER" \
@@ -823,7 +838,7 @@ install_user_limit_tool() {
 
     mkdir -p "$bindir" "$appdir" "$polkitdir" || { fail "Could not create tool directories"; return 1; }
 
-    cat > "$bindir/mint-user-limit-apply" <<'MINT_LIMIT_APPLY'
+    cat > "$bindir/mint-user-limit-apply" <<'MINT_LIMIT_APPLY' || { fail "Could not write $bindir/mint-user-limit-apply"; return 1; }
 #!/bin/bash
 # Root helper: change the restricted learner's ext4 quota limit.
 set -u
@@ -976,7 +991,7 @@ echo "Limit for $USER_NAME set to ${NEW_GB} GB (${KB_LIMIT} KB, ${INODE_LIMIT} i
 MINT_LIMIT_APPLY
     chmod 0755 "$bindir/mint-user-limit-apply" || { fail "Could not chmod mint-user-limit-apply"; return 1; }
 
-    cat > "$bindir/mint-user-limit" <<'MINT_LIMIT_GUI'
+    cat > "$bindir/mint-user-limit" <<'MINT_LIMIT_GUI' || { fail "Could not write $bindir/mint-user-limit"; return 1; }
 #!/bin/bash
 # Show/change the restricted learner's storage limit (zenity GUI or --set N CLI).
 # The desktop entry launches the GUI as the logged-in admin user so zenity can
@@ -1115,7 +1130,7 @@ exit 0
 MINT_LIMIT_GUI
     chmod 0755 "$bindir/mint-user-limit" || { fail "Could not chmod mint-user-limit"; return 1; }
 
-    cat > "$appdir/mint-user-limit.desktop" <<'MINT_LIMIT_DESKTOP'
+    cat > "$appdir/mint-user-limit.desktop" <<'MINT_LIMIT_DESKTOP' || { fail "Could not write $appdir/mint-user-limit.desktop"; return 1; }
 [Desktop Entry]
 Version=1.0
 Type=Application
@@ -1129,7 +1144,7 @@ StartupNotify=true
 MINT_LIMIT_DESKTOP
     chmod 0644 "$appdir/mint-user-limit.desktop" 2>/dev/null || true
 
-    cat > "$polkitdir/60-mint-user-limit.rules" <<'MINT_LIMIT_POLKIT'
+    cat > "$polkitdir/60-mint-user-limit.rules" <<'MINT_LIMIT_POLKIT' || { fail "Could not write $polkitdir/60-mint-user-limit.rules"; return 1; }
 // Allow only members of the sudo group to change the restricted learner's quota.
 polkit.addRule(function(action, subject) {
     if (action.id == "org.freedesktop.policykit.exec") {
@@ -1192,7 +1207,8 @@ hide_launchers() {
                  inmain && /^Hidden=/ { next }
                  { print }' "$src" > "$dest" || { fail "Could not write launcher override $dest"; return 1; }
             if ! grep -q '^Hidden=true$' "$dest"; then
-                printf 'Hidden=true\n' >> "$dest"
+                printf 'Hidden=true\n' >> "$dest" \
+                    || { fail "Could not append Hidden=true to $dest"; return 1; }
             fi
             log "Hid launcher $base ($label) for $RESTRICTED_USER (copied from ${src#$TARGET})"
         else
@@ -1217,7 +1233,8 @@ hide_launchers() {
                  inmain && /^Hidden=/ { next }
                  { print }' "$tf" > "$dest" || { fail "Could not write timekpr launcher override $dest"; return 1; }
             if ! grep -q '^Hidden=true$' "$dest"; then
-                printf 'Hidden=true\n' >> "$dest"
+                printf 'Hidden=true\n' >> "$dest" \
+                    || { fail "Could not append Hidden=true to $dest"; return 1; }
             fi
             found_timekpr=1
             log "Hid timekpr SU launcher $tb for $RESTRICTED_USER"
@@ -1361,13 +1378,13 @@ install_comaps() {
     run_cmd cp -a "$src/." "$TARGET/opt/comaps/" || { fail "Could not copy CoMaps payload to /opt/comaps"; return 1; }
     chmod 0755 "$TARGET/opt/comaps/CoMaps" || { fail "Could not chmod /opt/comaps/CoMaps"; return 1; }
 
-    cat > "$TARGET/usr/local/bin/comaps" <<'COMAPS_WRAPPER'
+    cat > "$TARGET/usr/local/bin/comaps" <<'COMAPS_WRAPPER' || { fail "Could not write /usr/local/bin/comaps wrapper"; return 1; }
 #!/bin/sh
 exec /opt/comaps/CoMaps "$@"
 COMAPS_WRAPPER
     chmod 0755 "$TARGET/usr/local/bin/comaps" || { fail "Could not chmod comaps wrapper"; return 1; }
 
-    cat > "$TARGET/usr/share/applications/comaps.desktop" <<'COMAPS_DESKTOP'
+    cat > "$TARGET/usr/share/applications/comaps.desktop" <<'COMAPS_DESKTOP' || { fail "Could not write /usr/share/applications/comaps.desktop"; return 1; }
 [Desktop Entry]
 Version=1.0
 Type=Application
@@ -1465,7 +1482,7 @@ configure_recoll_defaults() {
 
     mkdir -p "$home/Documents" "$home/Downloads" "$home/Desktop" "$confdir" || { fail "Could not create Recoll configuration directories"; return 1; }
     if [ ! -e "$conffile" ]; then
-        cat > "$conffile" <<'RECOLL_CONF'
+        cat > "$conffile" <<'RECOLL_CONF' || { fail "Could not write Recoll config $conffile"; return 1; }
 # Created by Linux Mint auto-install.
 # Space-separated list of directories indexed by Recoll.
 # Run "recollindex" (or open Recoll) to build the index on first use.
@@ -1498,7 +1515,7 @@ install_verdad() {
         || { fail "Could not create Verdad install directories"; return 1; }
     run_cmd install -m 0755 "$appimg" "$TARGET/opt/verdad/verdad.AppImage" || { fail "Could not install Verdad AppImage"; return 1; }
 
-    cat > "$TARGET/usr/local/bin/verdad" <<'VERDAD_WRAPPER'
+    cat > "$TARGET/usr/local/bin/verdad" <<'VERDAD_WRAPPER' || { fail "Could not write /usr/local/bin/verdad wrapper"; return 1; }
 #!/bin/sh
 APP=/opt/verdad/verdad.AppImage
 if [ ! -x "$APP" ]; then
@@ -1514,7 +1531,7 @@ exec "$APP" "$@"
 VERDAD_WRAPPER
     chmod 0755 "$TARGET/usr/local/bin/verdad" || { fail "Could not chmod verdad wrapper"; return 1; }
 
-    cat > "$TARGET/usr/share/applications/verdad.desktop" <<'VERDAD_DESKTOP'
+    cat > "$TARGET/usr/share/applications/verdad.desktop" <<'VERDAD_DESKTOP' || { fail "Could not write /usr/share/applications/verdad.desktop"; return 1; }
 [Desktop Entry]
 Version=1.0
 Type=Application
@@ -1586,7 +1603,7 @@ install_freecad() {
         || { fail "Could not create FreeCAD install directories"; return 1; }
     run_cmd install -m 0755 "$appimg" "$TARGET/opt/freecad/FreeCAD.AppImage" || { fail "Could not install FreeCAD AppImage"; return 1; }
 
-    cat > "$TARGET/usr/local/bin/freecad" <<'FREECAD_WRAPPER'
+    cat > "$TARGET/usr/local/bin/freecad" <<'FREECAD_WRAPPER' || { fail "Could not write /usr/local/bin/freecad wrapper"; return 1; }
 #!/bin/sh
 APP=/opt/freecad/FreeCAD.AppImage
 if [ ! -x "$APP" ]; then
@@ -1602,7 +1619,7 @@ exec "$APP" "$@"
 FREECAD_WRAPPER
     chmod 0755 "$TARGET/usr/local/bin/freecad" || { fail "Could not chmod freecad wrapper"; return 1; }
 
-    cat > "$TARGET/usr/share/applications/freecad.desktop" <<'FREECAD_DESKTOP'
+    cat > "$TARGET/usr/share/applications/freecad.desktop" <<'FREECAD_DESKTOP' || { fail "Could not write /usr/share/applications/freecad.desktop"; return 1; }
 [Desktop Entry]
 Version=1.0
 Type=Application
@@ -1666,7 +1683,7 @@ install_prusaslicer() {
         || { fail "Could not create PrusaSlicer install directories"; return 1; }
     run_cmd install -m 0755 "$appimg" "$TARGET/opt/prusaslicer/PrusaSlicer.AppImage" || { fail "Could not install PrusaSlicer AppImage"; return 1; }
 
-    cat > "$TARGET/usr/local/bin/prusa-slicer" <<'PRUSA_WRAPPER'
+    cat > "$TARGET/usr/local/bin/prusa-slicer" <<'PRUSA_WRAPPER' || { fail "Could not write /usr/local/bin/prusa-slicer wrapper"; return 1; }
 #!/bin/sh
 APP=/opt/prusaslicer/PrusaSlicer.AppImage
 if [ ! -x "$APP" ]; then
@@ -1682,7 +1699,7 @@ exec "$APP" "$@"
 PRUSA_WRAPPER
     chmod 0755 "$TARGET/usr/local/bin/prusa-slicer" || { fail "Could not chmod prusa-slicer wrapper"; return 1; }
 
-    cat > "$TARGET/usr/share/applications/prusaslicer.desktop" <<'PRUSA_DESKTOP'
+    cat > "$TARGET/usr/share/applications/prusaslicer.desktop" <<'PRUSA_DESKTOP' || { fail "Could not write /usr/share/applications/prusaslicer.desktop"; return 1; }
 [Desktop Entry]
 Version=1.0
 Type=Application
@@ -1811,7 +1828,7 @@ install_ppa_config() {
     local keydir="$TARGET/etc/apt/keyrings"
     local listdir="$TARGET/etc/apt/sources.list.d"
 
-    mkdir -p "$keydir" "$listdir" || return 1
+    mkdir -p "$keydir" "$listdir" || { fail "Could not create PPA keyring/list directories in target"; return 1; }
 
     if ! base64 -d > "$keydir/inkscape-dev-stable.gpg" <<'INKSCAPE_KEY_B64'
 xsFNBGY0ViQBEACsQsdIRXzyEkk38x2oDt1yQ/Kt3dsiDKJFNLbs/xiDHrgIW6cU1wZB0pfb3lCy
@@ -1871,11 +1888,11 @@ LIBREOFFICE_KEY_B64
     fi
     chmod 0644 "$keydir/libreoffice-ppa.gpg" 2>/dev/null || true
 
-    cat > "$listdir/inkscape-dev-stable.list" <<'INKSCAPE_LIST'
+    cat > "$listdir/inkscape-dev-stable.list" <<'INKSCAPE_LIST' || { fail "Could not write $listdir/inkscape-dev-stable.list"; return 1; }
 # Inkscape stable PPA (kept configured for updates once the machine has network)
 deb [signed-by=/etc/apt/keyrings/inkscape-dev-stable.gpg arch=amd64] https://ppa.launchpadcontent.net/inkscape.dev/stable/ubuntu noble main
 INKSCAPE_LIST
-    cat > "$listdir/libreoffice-ppa.list" <<'LIBREOFFICE_LIST'
+    cat > "$listdir/libreoffice-ppa.list" <<'LIBREOFFICE_LIST' || { fail "Could not write $listdir/libreoffice-ppa.list"; return 1; }
 # LibreOffice Fresh PPA (kept configured for updates once the machine has network)
 deb [signed-by=/etc/apt/keyrings/libreoffice-ppa.gpg arch=amd64] https://ppa.launchpadcontent.net/libreoffice/ppa/ubuntu noble main
 LIBREOFFICE_LIST
@@ -1895,11 +1912,11 @@ attempt() {
         return 1
     fi
 
-    ensure_target_binds || { fail "Failed to bind-mount /dev /sys /proc /run into /target"; return 1; }
+    ensure_target_binds || return 1
     mount_mint_data || return 1
 
     if ! TARGET_USER="$(find_target_user)"; then
-        fail "Could not determine target user (uid 1000)"
+        fail "Could not determine target user: no uid 1000 account in $TARGET/etc/passwd and debconf passwd/username unavailable"
         return 1
     fi
     log "Target user: $TARGET_USER"
@@ -1911,7 +1928,6 @@ attempt() {
     copy_user_files || return 1
 
     read_second_user || return 1
-    rm -f "$SECOND_USER_FILE" 2>/dev/null || true
     create_restricted_user || return 1
 
     # Harden the admin home after user files are copied/chowned.
@@ -1960,7 +1976,7 @@ show_failure_loop() {
 
     while :; do
         zenity --error --title "Provisioning Failed" --width 700 \
-            --text "<b>Offline provisioning failed.</b>\n\n$escaped\n\nWhat to do: switch to a console with Ctrl+Alt+F2 to inspect/fix the cause, then choose Retry.\n\nDetails: error above; full log: <tt>$LOG</tt> (fallback path if /target was not writable: <tt>/tmp/mint-autoinstall-fallback.log</tt>)." >/dev/null 2>&1 || true
+            --text "<b>Offline provisioning failed.</b>\n\nLast error: $escaped\n\nWhat to do: switch to a console with Ctrl+Alt+F2 to inspect/fix the cause, then choose Retry (or Stop here and re-run <tt>/cdrom/preseed/provision.sh</tt> from the console).\n\nLogs: <tt>/target/var/log/mint-autoinstall.log</tt> when /target was writable; fallback: <tt>/tmp/mint-autoinstall-fallback.log</tt>. Current log: <tt>$LOG</tt>." >/dev/null 2>&1 || true
 
         if zenity --question --title "Retry Provisioning?" --width 620 \
             --ok-label "Retry provisioning" --cancel-label "Stop here (stay live)" \
@@ -1970,7 +1986,7 @@ show_failure_loop() {
 
         log "Operator chose to stop; staying in live session (no reboot, no return to Ubiquity)"
         zenity --info --title "Provisioning Paused" --width 560 \
-            --text "Provisioning stopped. The system will NOT reboot. Open a console with Ctrl+Alt+F2, inspect the log, then re-run /cdrom/preseed/provision.sh if needed.\n\nDetails: log: <tt>$LOG</tt> (fallback path: <tt>/tmp/mint-autoinstall-fallback.log</tt>)." >/dev/null 2>&1 || true
+            --text "Provisioning stopped. The system will NOT reboot. Open a console with Ctrl+Alt+F2, inspect the logs (<tt>/target/var/log/mint-autoinstall.log</tt> and fallback <tt>/tmp/mint-autoinstall-fallback.log</tt>), then re-run <tt>/cdrom/preseed/provision.sh</tt> if needed.\n\nLast error: $escaped" >/dev/null 2>&1 || true
         return 1
     done
 }
@@ -1984,6 +2000,9 @@ main() {
         if attempt; then
             log "=== Provisioning succeeded ==="
             cleanup_env
+            # Delete the restricted-learner credentials only after a successful
+            # provision; they are kept across failures/operator stop for Retry.
+            rm -f "$SECOND_USER_FILE" 2>/dev/null || true
             return 0
         fi
         [ -n "$FAIL_REASON" ] || FAIL_REASON="Unknown error during provisioning"

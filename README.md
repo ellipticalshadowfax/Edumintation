@@ -56,7 +56,7 @@ The `MINT_DATA` partition slot is chosen as the first free partition slot in the
 
 Package list lives in [`config/packages.list`](config/packages.list).
 
-- **From the repositories:** Inkscape (stable PPA), LibreOffice (PPA), GIMP, Klavaro, `mc`, `dict` + `dictd` + `dict-gcide`, GoldenDict-ng + WordNet (GUI dictionary), NetworkManager OpenVPN plugin, Recoll (full-text document search), `quota`, the educational set (`gcompris-qt`, `tuxmath`, `qalculate-gtk` + `gnuplot`, `stellarium`, `krita`, `kalzium`, `step`, `solfege`, `kbruch`, `dia`), and `timekpr-next` (Timekpr-nExT) from `ppa:mjasnik/ppa`.
+- **From the repositories:** Inkscape (stable PPA), LibreOffice (PPA), GIMP, Klavaro, `mc`, `dict` + `dictd` + `dict-gcide`, GoldenDict-ng + WordNet (GUI dictionary), `wordnet` (WordNet lexical database + `wn`/`wordnet` CLI), NetworkManager OpenVPN plugin, Recoll (full-text document search), `quota`, the educational set (`gcompris-qt`, `tuxmath`, `qalculate-gtk` + `gnuplot`, `stellarium`, `krita`, `kalzium`, `step`, `solfege`, `kbruch`, `kgeography`, `dia`), and `timekpr-next` (Timekpr-nExT) from `ppa:mjasnik/ppa`.
 - **App payloads fetched by `scripts/refresh-payload.sh`:** FreeCAD (latest stable AppImage), PrusaSlicer 2.8.1 (official AppImage), Calibre (official offline tarball), and Verdad (AppImage from its release zip). The Verdad zip at `assets/verdad-linux-x86_64.zip` (or `VERDAD_ZIP=`) is **required** by the default refresh; use `--skip-apps` only for a basic repo-only build.
 - **Reproducibility:** AppImage versions are not all pinned. PrusaSlicer is pinned to 2.8.1, but FreeCAD tracks GitHub `releases/latest`, so re-running `refresh-payload.sh` later can fetch a newer FreeCAD.
 - **CoMaps (offline maps and navigation):** not available from the repositories. Build it separately and place it in `MINT_DATA/apps/comaps/`; provisioning installs it to `/opt/comaps` with a menu entry and skips it with a warning if the payload is absent.
@@ -71,10 +71,11 @@ Edit the list for your own setup (also update the `PKGS` array in `preseed/provi
 | Early learning | GCompris (`gcompris-qt`, activity-based) |
 | Mathematics | TuxMath (`tuxmath`, bundled lesson curriculum), KBruch (`kbruch`), Qalculate! (`qalculate-gtk`) with `gnuplot` |
 | Science | Stellarium (astronomy), Kalzium (chemistry), Step (physics) |
+| Geography | KGeography (`kgeography`, capitals, flags, regions) |
 | Art and design | Krita, GIMP, Inkscape, Dia (diagrams) |
 | Music | Solfege (`solfege`) |
 | Typing | Klavaro |
-| Dictionaries | `dict`/`dictd`/`dict-gcide`, GoldenDict-ng + WordNet |
+| Dictionaries | `dict`/`dictd`/`dict-gcide`, GoldenDict-ng + WordNet, `wordnet` CLI |
 | Office | LibreOffice |
 | Engineering | FreeCAD, PrusaSlicer (app payloads) |
 | Reading | Calibre (app payload) |
@@ -189,6 +190,22 @@ Before using it on a real machine:
 | `scripts/write-usb.sh` | `--device /dev/sdX`, `--yes`, `--iso PATH`, `--payload DIR`, `--no-copy`, `-h`/`--help` | `ISO`, `PAYLOAD` |
 | `scripts/sync-to-stick.sh` | `--mount PATH`, `--staging DIR`, `--no-debs`, `--dry-run`, `--yes`, `-h`/`--help` | `STAGING` |
 | `scripts/test-vm.sh` | actions: `start`, `stop`, `status`, `screenshot`, `key`, `type`, `hmp`, `qmp`, `clean`, `check-installed`, `boot-installed`; options: `--mode bios or uefi`, `--iso`, `--payload`, `--work`, `--name`, `--targets`, `--target-size`, `--mem`, `--smp`, `--data-size`, `--fresh`, `--hold-ms`, `--yes`, `-h`/`--help` | `SCRATCH`, `MODE`, `NAME`, `WORK`, `ISO`, `PAYLOAD`, `TARGETS`, `TARGET_SIZE`, `MEM`, `SMP`, `DATA_SIZE`, `HOLD_MS` |
+
+## Manual pages
+
+roff manual pages for the user-facing scripts and an operational overview live in `man/` (repository only; they are not copied into the ISO). From the repository root:
+
+```bash
+man -l man/build-iso.1
+man -l man/refresh-payload.1
+man -l man/sync-to-stick.1
+man -l man/write-usb.1
+man -l man/test-vm.1
+man -l man/mint-driver-check.1
+man -l man/mint-autoinstall.7
+```
+
+`man -l` reads the file directly, so there is no installation step. Viewing requires `man-db` (the `man` command, usually installed; its formatter dependency `groff-base` is sufficient and the full `groff` package is not required). `scripts/<name>.sh --help` and `preseed/mint-driver-check.sh --help` print the same options at runtime.
 
 ## Other distributions
 

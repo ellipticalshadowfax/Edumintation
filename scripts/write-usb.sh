@@ -116,7 +116,8 @@ DEVICE="$(realpath -e -- "$DEVICE")" || die "could not resolve $DEVICE"
 if [ -e "/sys/class/block/$(basename "$DEVICE")/partition" ]; then
     die "$DEVICE is a partition; pass the whole disk (e.g. /dev/sdb, not /dev/sdb1)"
 fi
-[ "$(blockdev --getro "$DEVICE")" = "0" ] || die "$DEVICE is read-only"
+RO="$(blockdev --getro "$DEVICE")" || die "blockdev --getro failed for $DEVICE"
+[ "$RO" = "0" ] || die "$DEVICE is read-only"
 
 # Refuse non-removable, non-USB disks (an unmounted internal disk must not pass).
 DISK_NAME="$(basename "$DEVICE")"
@@ -139,22 +140,27 @@ if [ "$REMOVABLE" != "1" ] && [ "$TRANSPORT" != "usb" ]; then
 fi
 
 # Refuse the disk hosting /.
-ROOT_SRC="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+ROOT_SRC="$(findmnt -n -o SOURCE / 2>/dev/null)" \
+    || die "findmnt failed resolving the root filesystem source; cannot verify $DEVICE is not the host root disk"
 ROOT_DISK=""
 if [ -n "$ROOT_SRC" ] && [ -b "$ROOT_SRC" ]; then
     ROOT_DISK="$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null | head -1 || true)"
+    [ -n "$ROOT_DISK" ] || ROOT_DISK="$(basename "$ROOT_SRC")"
 fi
 if [ -n "$ROOT_DISK" ] && [ "/dev/$ROOT_DISK" = "$DEVICE" ]; then
     die "refusing to overwrite $DEVICE: it hosts the running root filesystem"
 fi
 
 # Refuse if any partition/device on the target is mounted or used as swap.
-MOUNTS="$(lsblk -nrpo NAME,MOUNTPOINTS "$DEVICE" 2>/dev/null | awk 'NF>1 && $2!="" {print $1" -> "$2}')"
+MOUNTS="$(lsblk -nrpo NAME,MOUNTPOINTS "$DEVICE" 2>/dev/null | awk 'NF>1 && $2!="" {print $1" -> "$2}')" \
+    || die "lsblk failed inspecting mounts on $DEVICE"
 if [ -n "$MOUNTS" ]; then
     echo "$MOUNTS" >&2
     die "refusing to overwrite $DEVICE: it has mounted filesystems"
 fi
-if swapon --show=NAME --noheadings 2>/dev/null | grep -q "^${DEVICE}"; then
+SWAPS="$(swapon --show=NAME --noheadings 2>/dev/null)" \
+    || die "swapon --show failed; cannot verify $DEVICE is not in use as swap"
+if grep -q "^${DEVICE}" <<< "$SWAPS"; then
     die "refusing to overwrite $DEVICE: it is in use as swap"
 fi
 
@@ -166,7 +172,7 @@ command -v blockdev >/dev/null 2>&1 || die "blockdev is required"
 command -v rsync >/dev/null 2>&1 || command -v cp >/dev/null 2>&1 || die "rsync or cp is required"
 
 [ -f "$ISO" ] || die "ISO not found: $ISO"
-ISO_BYTES="$(stat -c %s -- "$ISO")"
+ISO_BYTES="$(stat -c %s -- "$ISO")" || die "cannot stat ISO: $ISO"
 MIN_ISO_BYTES=$(( 1024 * 1024 ))
 [ "$ISO_BYTES" -ge "$MIN_ISO_BYTES" ] \
     || die "ISO is too small to be a hybrid image: $ISO ($ISO_BYTES bytes, need at least $MIN_ISO_BYTES)"
@@ -247,7 +253,8 @@ END_SECTOR="$ISO_SECTORS"
 [ "$MAX_END" -gt "$END_SECTOR" ] && END_SECTOR="$MAX_END"
 START_SECTOR=$(( (END_SECTOR + 2047) / 2048 * 2048 ))
 
-DEV_BYTES="$(blockdev --getsize64 "$DEVICE")"
+DEV_BYTES="$(blockdev --getsize64 "$DEVICE")" \
+    || die "blockdev --getsize64 failed for $DEVICE"
 REQUIRED_BYTES=$(( START_SECTOR * 512 + 64 * 1024 * 1024 ))
 if [ "$DEV_BYTES" -lt "$REQUIRED_BYTES" ]; then
     die "$DEVICE is too small: ${DEV_BYTES} bytes, need at least ${REQUIRED_BYTES} bytes for ISO + MINT_DATA"
@@ -291,7 +298,8 @@ trap cleanup EXIT
 # 1. Write ISO.
 # ---------------------------------------------------------------------------
 info "Writing ISO to $DEVICE with dd"
-dd if="$ISO" of="$DEVICE" bs=4M conv=fsync status=progress
+dd if="$ISO" of="$DEVICE" bs=4M conv=fsync status=progress \
+    || die "dd failed writing $ISO to $DEVICE; device is partially written — fix the cause and re-run write-usb.sh to retry"
 sync
 
 # ---------------------------------------------------------------------------
@@ -431,13 +439,14 @@ for _ in $(seq 1 20); do
     [ -b "$PART_DEV" ] && break
     sleep 0.5
 done
-[ -b "$PART_DEV" ] || die "partition device $PART_DEV did not appear after partition table update"
+[ -b "$PART_DEV" ] || die "partition device $PART_DEV did not appear after partition table update; re-plug the USB stick or run 'partprobe $DEVICE', then re-run write-usb.sh"
 
 # ---------------------------------------------------------------------------
 # 3. Format MINT_DATA FAT32.
 # ---------------------------------------------------------------------------
 info "Creating FAT32 filesystem MINT_DATA on $PART_DEV"
-mkfs.vfat -F32 -n MINT_DATA "$PART_DEV"
+mkfs.vfat -F32 -n MINT_DATA "$PART_DEV" \
+    || die "mkfs.vfat failed creating MINT_DATA on $PART_DEV (ISO is already written; check 'dmesg | tail' and re-run write-usb.sh)"
 
 # ---------------------------------------------------------------------------
 # 4. Mount and copy payload/.
@@ -445,17 +454,22 @@ mkfs.vfat -F32 -n MINT_DATA "$PART_DEV"
 if [ "$COPY_PAYLOAD" -eq 1 ]; then
     MNT="$(mktemp -d "${TMPDIR:-/tmp}/mint-data.XXXXXX")"
     info "Mounting $PART_DEV at $MNT"
-    mount "$PART_DEV" "$MNT"
-    mkdir -p "$MNT/debs" "$MNT/apps" "$MNT/files"
+    mount "$PART_DEV" "$MNT" \
+        || die "failed to mount $PART_DEV at $MNT (check 'dmesg | tail' for the filesystem error)"
+    mkdir -p "$MNT/debs" "$MNT/apps" "$MNT/files" \
+        || die "failed to create debs/apps/files directories in $MNT (check free space on $PART_DEV)"
     info "Copying payload from $PAYLOAD"
     # FAT32 has no symlinks/permissions: dereference symlinks, don't copy modes.
     if command -v rsync >/dev/null 2>&1; then
-        rsync -rtL --no-owner --no-group --no-perms --modify-window=2 "$PAYLOAD"/ "$MNT"/
+        rsync -rtL --no-owner --no-group --no-perms --modify-window=2 "$PAYLOAD"/ "$MNT"/ \
+            || die "rsync failed copying payload $PAYLOAD -> $PART_DEV (check free space on MINT_DATA; payload may be incomplete)"
     else
-        cp -rL --no-preserve=mode,ownership "$PAYLOAD"/. "$MNT"/
+        cp -rL --no-preserve=mode,ownership "$PAYLOAD"/. "$MNT"/ \
+            || die "cp failed copying payload $PAYLOAD -> $PART_DEV (check free space on MINT_DATA; payload may be incomplete)"
     fi
     sync
-    umount "$MNT"
+    umount "$MNT" \
+        || die "failed to unmount $MNT; payload writes may not be flushed to $PART_DEV (run sync, then unmount $PART_DEV)"
     rmdir "$MNT" 2>/dev/null || true
     MNT=""
 fi

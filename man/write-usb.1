@@ -1,0 +1,203 @@
+.TH WRITE-USB 1 "2026-12-17" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+write\-usb.sh \- write the remastered ISO to a USB stick and create a MINT_DATA partition
+.SH SYNOPSIS
+.B write\-usb.sh
+.B \-\-device
+.I /dev/sdX
+.B \-\-yes
+.RI [ options ]
+.SH DESCRIPTION
+.B write\-usb.sh
+writes the remastered ISO to a USB whole\-disk device and creates a
+.B MINT_DATA
+partition in the first free partition slot (usually 3):
+.IP "1." 4
+dd the hybrid ISO to the device (partitions 1 and 2 come from the ISO);
+.IP "2." 4
+append the
+.B MINT_DATA
+partition in the first free slot (usually 3) after the ISO, type 0x0c, 1 MiB
+aligned;
+.IP "3." 4
+run
+.B mkfs.vfat \-F32 \-n MINT_DATA
+on that partition;
+.IP "4." 4
+mount it and copy
+.I payload/
+.RB ( debs/ ", " apps/ ", " files/ ).
+.PP
+Both
+.B \-\-device
+and
+.B \-\-yes
+are required. With no arguments the script prints usage and exits without
+touching any device. It must be run as root. The target device must be a
+whole USB/removable disk. The script displays the disk name, model, serial and
+size, the ISO path, the chosen partition number and the payload path before
+writing.
+.PP
+The
+.B MINT_DATA
+partition slot is the first free slot in the ISO's MBR and GPT tables, so it is
+usually partition 3 (\fI/dev/sdX3\fR) but may differ; mount it by label
+(\fBMINT_DATA\fR) rather than by device number.
+.SH OPTIONS
+.TP
+.BI \-\-device " /dev/sdX"
+Whole\-disk block device to overwrite. Required and destructive. Must be an
+absolute
+.I /dev/...
+path.
+.TP
+.BR \-\-yes ", " \-y
+Confirm that you really want to erase that device. Required.
+.TP
+.BI \-\-iso " PATH"
+Remastered ISO (default:
+.IR out/linuxmint\-22.3\-autoinstall\.iso
+in the repository root).
+.TP
+.BI \-\-payload " DIR"
+Payload directory to copy (default:
+.IR payload/
+in the repository root).
+.TP
+.B \-\-no\-copy
+Create and format
+.B MINT_DATA
+but skip copying
+.IR payload/ .
+.TP
+.BR \-h ", " \-\-help
+Show help and do nothing.
+.SH ENVIRONMENT
+.TP
+.BR ISO " (default: " "<repo>/out/linuxmint\-22.3\-autoinstall\.iso" ")"
+Remastered ISO path when
+.B \-\-iso
+is not given.
+.TP
+.BR PAYLOAD " (default: " "<repo>/payload" ")"
+Payload directory when
+.B \-\-payload
+is not given.
+.SH SAFETY
+This script is destructive: it erases the whole target device, including every
+existing partition and any existing
+.BR MINT_DATA .
+It refuses to run unless both
+.B \-\-device
+and
+.B \-\-yes
+are supplied, it is run as root, and the target passes all of the following
+checks:
+.IP \(bu 2
+the path is an absolute
+.I /dev/...
+block device that exists and is not read\-only;
+.IP \(bu 2
+the target is a whole disk, not a partition (pass
+.IR /dev/sdb ,
+not
+.IR /dev/sdb1 );
+.IP \(bu 2
+the target is a removable or USB device (checked with
+.BR lsblk );
+.IP \(bu 2
+the target does not host the running root filesystem, has no mounted
+filesystems, and is not in use as swap;
+.IP \(bu 2
+the ISO exists, is at least 1 MiB, and has a parseable hybrid partition table;
+.IP \(bu 2
+the device is large enough for the ISO plus the
+.B MINT_DATA
+partition;
+.IP \(bu 2
+the payload directory exists unless
+.B \-\-no\-copy
+is used.
+.PP
+Identify the stick with
+.B lsblk
+before running the script. Double\-check that the device really is the stick,
+not a system disk.
+.SH FILES
+.TP
+.I out/linuxmint\-22.3\-autoinstall\.iso
+Default remastered ISO.
+.TP
+.I payload/
+Default payload copied to
+.IR MINT_DATA :
+.IR debs/ ", " apps/ ", " files/ .
+.TP
+.I /dev/sdX1
+ISO9660 remastered ISO partition (from the ISO).
+.TP
+.I /dev/sdX2
+VFAT EFI System Partition, about 5 MiB (from the ISO).
+.TP
+.I /dev/sdX3
+FAT32
+.B MINT_DATA
+partition in the first free slot (usually 3), holding
+.IR debs/ ", " apps/ ", " files/ ", " shared/
+and optional
+.IR extra\-packages.txt .
+.SH EXIT STATUS
+.TP
+.B 0
+Stick written successfully, or help shown (or usage printed with no arguments).
+.TP
+.B 1
+Error: not root, missing required tool, device rejected by a safety check, ISO
+or payload invalid, or a write/format/copy step failed.
+.TP
+.B 2
+Refused because
+.B \-\-device
+or
+.B \-\-yes
+is missing, or invalid command\-line usage.
+.SH EXAMPLES
+Identify the USB stick:
+.PP
+.nf
+lsblk -o NAME,SIZE,MODEL,SERIAL,TRAN,MOUNTPOINT
+.fi
+.PP
+Write the stick (erases the whole device; replace
+.I /dev/sdX
+with the stick's whole\-disk device):
+.PP
+.nf
+sudo scripts/write-usb.sh --device /dev/sdX --yes
+.fi
+.PP
+Use a different ISO or payload directory, or create
+.B MINT_DATA
+without copying the payload:
+.PP
+.nf
+sudo scripts/write-usb.sh --device /dev/sdX --yes \\
+  --iso out/linuxmint-22.3-autoinstall.iso --payload payload
+sudo scripts/write-usb.sh --device /dev/sdX --yes --no-copy
+.fi
+.PP
+Show help:
+.PP
+.nf
+scripts/write-usb.sh --help
+.fi
+.SH SEE ALSO
+.BR build\-iso (1),
+.BR refresh\-payload (1),
+.BR sync\-to\-stick (1),
+.BR test\-vm (1),
+.BR mint\-autoinstall (7),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

@@ -1,0 +1,110 @@
+.TH BUILD-ISO 1 "2026-12-17" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+build\-iso.sh \- remaster the Linux Mint 22.3 ISO with preseed files and an autoinstall boot entry
+.SH SYNOPSIS
+.B build\-iso.sh
+.RB [ \-h | \-\-help ]
+.SH DESCRIPTION
+.B build\-iso.sh
+remasters the stock Linux Mint 22.3 Cinnamon ISO with the preseed files and an
+automatic\-install boot entry. It extracts the stock GRUB and ISOLINUX
+configuration files, prepends an autoinstall entry with a five\-second timeout,
+overlays
+.I preseed/
+at
+.IR /preseed ,
+replays the El Torito and isohybrid boot metadata with
+.BR xorriso ,
+and verifies the BIOS and UEFI boot images and the preseed file contents of the
+output ISO. The stock casper UUID is read from the ISO's own boot configuration.
+.PP
+Run it from the repository root. The stock ISO, the output ISO and the preseed
+directory are selected with environment variables. The script refuses to build
+if the stock ISO is missing, if the preseed directory is missing or empty, or
+if the output path is the same file as the stock ISO. It requires
+.BR xorriso ,
+.B python3
+and
+.BR realpath .
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Show usage, including the current resolved values of
+.BR STOCK_ISO ,
+.B PRESEED_DIR
+and
+.BR OUT_ISO ,
+and exit.
+.PP
+Unknown arguments are rejected with exit status 2.
+.SH ENVIRONMENT
+.TP
+.BR STOCK_ISO " (default: " "./linuxmint\-22.3\-cinnamon\-64bit.iso" ")"
+Path to the stock Linux Mint 22.3 Cinnamon 64\-bit ISO.
+.TP
+.BR PRESEED_DIR " (default: " "preseed/" ")"
+Directory of preseed files (including
+.BR mint.seed ,
+.BR preinstall.sh ,
+.BR provision.sh
+and
+.BR mint\-driver\-check.sh )
+to overlay at
+.IR /preseed .
+.TP
+.BR OUT_ISO " (default: " "out/linuxmint\-22.3\-autoinstall\.iso" ")"
+Output path for the remastered autoinstall ISO. It must not be the same file as
+.BR STOCK_ISO .
+.SH FILES
+.TP
+.I ./linuxmint\-22.3\-cinnamon\-64bit.iso
+Default stock ISO input.
+.TP
+.I preseed/
+Preseed files overlaid at
+.IR /preseed ;
+must contain at least one file.
+.TP
+.I out/linuxmint\-22.3\-autoinstall\.iso
+Default remastered ISO output (about 3.1 GB / 2.9 GiB).
+.SH EXIT STATUS
+.TP
+.B 0
+ISO built and verified, or
+.B \-\-help
+was requested.
+.TP
+.B 1
+Error: stock ISO not found, required tool missing, preseed directory missing or
+empty, ISO build failed, or boot/preseed verification failed.
+.TP
+.B 2
+Unknown command\-line argument.
+.SH EXAMPLES
+Build the ISO from the repository root using the default stock ISO location:
+.PP
+.nf
+STOCK_ISO=/path/to/linuxmint-22.3-cinnamon-64bit.iso scripts/build-iso.sh
+.fi
+.PP
+Build from an ISO under your home directory and write to a chosen output path:
+.PP
+.nf
+STOCK_ISO="$HOME/Downloads/linuxmint-22.3-cinnamon-64bit.iso" \\
+  OUT_ISO="$HOME/out/linuxmint-22.3-autoinstall.iso" scripts/build-iso.sh
+.fi
+.PP
+Show the options and current default paths:
+.PP
+.nf
+scripts/build-iso.sh --help
+.fi
+.SH SEE ALSO
+.BR refresh\-payload (1),
+.BR write\-usb (1),
+.BR test\-vm (1),
+.BR mint\-autoinstall (7),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

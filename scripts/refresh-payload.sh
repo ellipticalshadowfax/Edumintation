@@ -150,7 +150,8 @@ for deb in "${EXTRA_DEBS[@]}"; do
   if [[ "$arch" != "amd64" && "$arch" != "all" ]]; then
     die "$(basename -- "$deb") has architecture $arch; target is amd64 (refusing to copy/register it)"
   fi
-  cp -f -- "$deb" "$DEBS_DIR/$(basename -- "$deb")"
+  cp -f -- "$deb" "$DEBS_DIR/$(basename -- "$deb")" \
+    || die "failed to copy dropped .deb $deb into $DEBS_DIR (check permissions/free space)"
   DROPPED_SPECS+=("${pkg}=${ver}")
   # Remember dropped package names so preseed/provision.sh installs them too.
   extra_list="$PAYLOAD_DIR/extra-packages.txt"
@@ -229,20 +230,25 @@ REQ_TARGETS=("${CONFIG_PKGS[@]}" "${EXTRA_PKGS[@]}" "${DROPPED_SPECS[@]}")
 # 4. Generate Packages.gz from whatever is already in debs/, then apt update.
 # ---------------------------------------------------------------------------
 rebuild_index() {
-  (cd "$DEBS_DIR" && dpkg-scanpackages -m . /dev/null 2>/dev/null | gzip -9n > Packages.gz)
-  gzip -t "$DEBS_DIR/Packages.gz"
+  local err="$WORK_DIR/dpkg-scanpackages.err"
+  (cd "$DEBS_DIR" && dpkg-scanpackages -m . /dev/null 2>"$err" | gzip -9n > Packages.gz) \
+    || { if [ -s "$err" ]; then cat "$err" >&2; fi; die "failed to rebuild $DEBS_DIR/Packages.gz (dpkg-scanpackages/gzip failed; check $DEBS_DIR permissions and free space)"; }
+  gzip -t "$DEBS_DIR/Packages.gz" \
+    || die "corrupt $DEBS_DIR/Packages.gz after index rebuild"
 }
 rebuild_index
 log "indexed $(find "$DEBS_DIR" -maxdepth 1 -name '*.deb' | wc -l) existing debs"
 
 log "updating temporary APT lists (noble, noble-updates, PPAs, jammy fallback)"
-apt-get update -qq
+apt-get update -qq \
+  || die "apt-get update failed (check network connectivity and deb sources in $CONFIG_FILE; APT_CONFIG=$APT_CONFIG)"
 
 # ---------------------------------------------------------------------------
 # 5. Download the dependency closure (download-only, no recommends).
 # ---------------------------------------------------------------------------
 log "resolving closure for: ${REQ_TARGETS[*]}"
-apt-get install -y --download-only --no-install-recommends "${REQ_TARGETS[@]}"
+apt-get install -y --download-only --no-install-recommends "${REQ_TARGETS[@]}" \
+  || die "apt-get download failed resolving closure for: ${REQ_TARGETS[*]} (check network and deb sources in $CONFIG_FILE; APT_CONFIG=$APT_CONFIG)"
 
 # Copy downloaded debs into payload/debs (apt cache filenames use %3a for ':').
 # Ask apt for the exact install set against an empty cache dir so we only copy
@@ -251,10 +257,14 @@ EMPTY_ARCHIVES="$WORK_DIR/empty-archives"
 rm -rf -- "$EMPTY_ARCHIVES"
 mkdir -p "$EMPTY_ARCHIVES/partial"
 URIS_FILE="$WORK_DIR/uris.txt"
-apt-get install -y --no-install-recommends --print-uris \
+PRINT_URIS_ERR="$WORK_DIR/print-uris.err"
+if ! apt-get install -y --no-install-recommends --print-uris \
   -o "Dir::Cache::archives=$EMPTY_ARCHIVES" \
-  "${REQ_TARGETS[@]}" 2>/dev/null \
-  | awk 'substr($0,1,1) == "\x27" {print $2}' > "$URIS_FILE"
+  "${REQ_TARGETS[@]}" 2>"$PRINT_URIS_ERR" \
+  | awk 'substr($0,1,1) == "\x27" {print $2}' > "$URIS_FILE"; then
+  if [ -s "$PRINT_URIS_ERR" ]; then cat "$PRINT_URIS_ERR" >&2; fi
+  die "apt-get --print-uris failed while resolving closure for: ${REQ_TARGETS[*]}"
+fi
 (($(wc -l < "$URIS_FILE") > 0)) || die "apt-get --print-uris returned no package URIs"
 new_count=0
 missing_count=0
@@ -296,7 +306,8 @@ download_file() {
   local tmp="${dest}.part"
   curl -fL --retry 3 --retry-delay 2 --connect-timeout 30 -o "$tmp" "$url" \
     || { rm -f -- "$tmp"; die "download failed: $url"; }
-  mv -f -- "$tmp" "$dest"
+  mv -f -- "$tmp" "$dest" \
+    || { rm -f -- "$tmp"; die "failed to move downloaded file into place: $dest"; }
 }
 
 # ---------------------------------------------------------------------------
@@ -503,7 +514,8 @@ fetch_verdad() {
   [[ -f "$VERDAD_ZIP" ]] || die "Verdad zip not found: $VERDAD_ZIP (set VERDAD_ZIP=/path/to/verdad-linux-x86_64.zip or place it in assets/)"
   rm -rf -- "$unpack"
   mkdir -p "$dir" "$unpack"
-  unzip -o -q "$VERDAD_ZIP" -d "$unpack"
+  unzip -o -q "$VERDAD_ZIP" -d "$unpack" \
+    || die "failed to unzip $VERDAD_ZIP (corrupt archive?)"
 
   local appimage
   appimage="$(find "$unpack" -maxdepth 1 -type f -name 'verdad-*-Linux-x86_64.AppImage' | sort | head -n 1)"
@@ -515,7 +527,8 @@ fetch_verdad() {
     [[ -e "$f" ]] || continue
     [[ "$(basename -- "$f")" == "$(basename -- "$appimage")" ]] || rm -f -- "$f"
   done
-  cp -f -- "$appimage" "$dir/"
+  cp -f -- "$appimage" "$dir/" \
+    || die "failed to copy $appimage into $dir"
 
   local ver zip_sha app_sha
   ver="$(basename -- "$appimage" | sed -n 's/^verdad-\([^-]*\)-Linux-x86_64\.AppImage$/\1/p')"
@@ -546,7 +559,8 @@ sync_sword() {
     return 0
   fi
   mkdir -p "$FILES_DIR/.sword"
-  rsync -a --delete "$SWORD_SRC/" "$FILES_DIR/.sword/"
+  rsync -a --delete "$SWORD_SRC/" "$FILES_DIR/.sword/" \
+    || die "rsync failed mirroring $SWORD_SRC -> $FILES_DIR/.sword"
   log "mirrored $SWORD_SRC -> payload/files/.sword ($(find "$FILES_DIR/.sword" -type f | wc -l) files, $(du -sh "$FILES_DIR/.sword" | awk '{print $1}'))"
 }
 

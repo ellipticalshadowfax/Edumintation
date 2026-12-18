@@ -227,8 +227,10 @@ xorriso \
 # 5. Verify ISO: El Torito BIOS+UEFI, hybrid MBR/GPT, preseed files, entries.
 # ---------------------------------------------------------------------------
 info "Verifying output ISO"
-TORITO_REPORT="$(xorriso -indev "$OUT_ISO" -report_el_torito plain 2>/dev/null || true)"
-SYSAREA_REPORT="$(xorriso -indev "$OUT_ISO" -report_system_area plain 2>/dev/null || true)"
+TORITO_REPORT="$(xorriso -indev "$OUT_ISO" -report_el_torito plain 2>/dev/null)" \
+    || die "xorriso failed to inspect El Torito report of output ISO: $OUT_ISO"
+SYSAREA_REPORT="$(xorriso -indev "$OUT_ISO" -report_system_area plain 2>/dev/null)" \
+    || die "xorriso failed to inspect system area report of output ISO: $OUT_ISO"
 
 echo "$TORITO_REPORT" | grep -Eq '^El Torito boot img *: *[0-9]+ +BIOS +y' \
     || { echo "$TORITO_REPORT" >&2; die "El Torito BIOS boot image missing"; }
@@ -274,8 +276,9 @@ while IFS= read -r rel; do
     info "  verified /preseed/$rel"
 done < "$PRESEED_FILE_LIST"
 
-SIZE_BYTES="$(stat -c %s "$OUT_ISO")"
+SIZE_BYTES="$(stat -c %s "$OUT_ISO")" || die "could not stat output ISO: $OUT_ISO"
 SIZE_SECTORS=$(( (SIZE_BYTES + 511) / 512 ))
+SHA256="$(sha256sum "$OUT_ISO" | awk '{print $1}')" || die "sha256sum failed on output ISO: $OUT_ISO"
 info "Done: $OUT_ISO"
 info "  size: $SIZE_BYTES bytes ($SIZE_SECTORS sectors)"
-info "  sha256: $(sha256sum "$OUT_ISO" | awk '{print $1}')"
+info "  sha256: $SHA256"

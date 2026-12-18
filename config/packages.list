@@ -3,7 +3,7 @@
 # Consumed ONLY by scripts/refresh-payload.sh to fetch the offline payload
 # .debs into payload/debs/. It is NOT read by the installer or provisioner at
 # boot: preseed/provision.sh has a hardcoded PKGS=(...) array that MUST be kept
-# in sync with the package names below (43 entries).
+# in sync with the package names below (45 entries).
 #
 # Syntax contract:
 #   - One or more package names per line (whitespace-separated).
@@ -26,6 +26,7 @@ dictd                      # dictionary server (required by provision.sh enable_
 dict-gcide                 # GCIDE dictionary data for dictd
 goldendict-ng
 goldendict-wordnet         # WordNet data for GoldenDict-ng
+wordnet                    # WordNet lexical database + CLI (wn, wordnet)
 gimp
 network-manager-openvpn
 network-manager-openvpn-gnome
@@ -44,6 +45,7 @@ kalzium                    # chemistry
 step                       # KDE interactive physics simulator
 solfege                    # ear training
 kbruch                     # fraction trainer
+kgeography                 # geography learning game
 dia                        # diagram editor
 
 # CoMaps Qt6 runtime dependencies

@@ -397,7 +397,8 @@ build_data_image() {
     size_kb="$(parse_size_kb "$size")" || die "invalid --data-size: $size (use e.g. 512M, 512MiB, 3G, 3GB)"
 
     if [ -d "$PAYLOAD" ]; then
-        payload_size_kb="$(du -sk "$PAYLOAD" | awk '{print $1}')"
+        payload_size_kb="$(du -sk "$PAYLOAD" | awk '{print $1}')" \
+            || die "du failed sizing payload directory: $PAYLOAD"
         local needed_kb=$(( payload_size_kb * 3 / 2 + 128 * 1024 ))
         if [ "$needed_kb" -gt "$size_kb" ]; then
             local new_mb=$(( (needed_kb + 1023) / 1024 ))
@@ -407,8 +408,10 @@ build_data_image() {
     fi
 
     rm -f "$img"
-    truncate -s "$size" "$img"
-    mkfs.vfat -F32 -n MINT_DATA "$img" >/dev/null
+    truncate -s "$size" "$img" \
+        || die "truncate failed creating MINT_DATA image $img (size $size; check free space in $WORK)"
+    mkfs.vfat -F32 -n MINT_DATA "$img" >/dev/null \
+        || die "mkfs.vfat failed creating FAT32 MINT_DATA image $img ($size)"
 
     local src="$PAYLOAD"
     local dummy="$WORK/dummy-payload"
@@ -428,7 +431,8 @@ build_data_image() {
     shopt -s dotglob nullglob
     local entry
     for entry in "$src"/*; do
-        mcopy -i "$img" -s "$entry" ::/
+        mcopy -i "$img" -s "$entry" ::/ \
+            || die "mcopy failed copying $entry into MINT_DATA image $img (check image size: --data-size $DATA_SIZE)"
     done
     shopt -u dotglob nullglob
 
@@ -514,7 +518,8 @@ action_start() {
         local disk="$WORK/target${i}.qcow2"
         if [ ! -f "$disk" ]; then
             info "Creating target disk $disk ($TARGET_SIZE)"
-            qemu-img create -f qcow2 "$disk" "$TARGET_SIZE" >/dev/null
+            qemu-img create -f qcow2 "$disk" "$TARGET_SIZE" >/dev/null \
+                || die "qemu-img create failed for $disk (size $TARGET_SIZE; check free space in $WORK)"
         fi
     done
 
@@ -565,7 +570,8 @@ action_start() {
         find_ovmf || die "OVMF firmware not found on host (checked /usr/share/OVMF and /usr/share/ovmf); UEFI mode unavailable"
         if [ -n "$OVMF_VARS" ]; then
             if [ ! -f "$WORK/OVMF_VARS.fd" ] || [ "$FRESH" -eq 1 ]; then
-                cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
+                cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd" \
+                    || die "failed to copy OVMF_VARS $OVMF_VARS to $WORK/OVMF_VARS.fd"
                 chmod u+w "$WORK/OVMF_VARS.fd"
             fi
             qemu_args+=(
@@ -721,7 +727,8 @@ action_screenshot() {
             mv "$ppm" "$out"
         fi
     elif command -v convert >/dev/null 2>&1; then
-        convert "$ppm" "$out"
+        convert "$ppm" "$out" \
+            || die "ImageMagick 'convert' failed converting $ppm to $out (PPM left at $ppm)"
         rm -f "$ppm"
     else
         die "cannot convert $ppm to PNG: ImageMagick 'convert' not found (PPM left at $ppm)"
@@ -823,7 +830,7 @@ action_clean() {
     done < <(find "$WORK" -mindepth 1 -maxdepth 1 2>/dev/null | sort)
     confirm "Delete $WORK and stop its VM?" || die "aborted"
     action_stop >/dev/null 2>&1 || true
-    rm -rf "$WORK"
+    rm -rf "$WORK" || die "failed to remove work directory: $WORK"
     info "Removed $WORK"
 }
 

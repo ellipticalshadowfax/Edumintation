@@ -15,10 +15,13 @@ scripts/refresh-payload.sh build payload/ (local APT repo + apps + files)
 scripts/write-usb.sh       write ISO to USB, add FAT32 MINT_DATA, copy payload
 scripts/sync-to-stick.sh   copy staging changes onto a mounted MINT_DATA in place
 scripts/test-vm.sh         QEMU/KVM BIOS/UEFI harness (offline, QMP helpers)
+man/                       roff manual pages: one per script plus mint-autoinstall(7)
 docs/SETUP.md              this file
 ```
 
 Build artifacts are ignored: `out/`, `payload/`, `staging/`, `scratch/`, `assets/`.
+
+Manual pages are kept in `man/` in the repository only and are not baked into the ISO. View them from the repository root with `man -l man/mint-autoinstall.7` (install flow, logs, offline recovery) or, for a script, `man -l man/write-usb.1` (replace `write-usb` with `build-iso`, `refresh-payload`, `sync-to-stick`, `test-vm` or `mint-driver-check`). Each script's `--help` prints the same options at runtime.
 
 ## 1. Build host packages (Debian/Ubuntu/Mint)
 

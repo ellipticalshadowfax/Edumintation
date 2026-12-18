@@ -35,6 +35,7 @@ Copies staged changes from staging/ onto the mounted MINT_DATA partition in plac
   --dry-run       show what would be copied, change nothing
   --yes, -y       skip the interactive 'Proceed? [y/N]' confirmation (required
                   when stdin is not a TTY)
+  -h, --help      show this help and exit
 EOF
 }
 
@@ -180,7 +181,8 @@ if [ "$DRY_RUN" = 0 ]; then
 fi
 if [ -d "$STAGING/files" ] && { [ "$DRY_RUN" = 1 ] || [ -n "$(find "$STAGING/files" -mindepth 1 -print -quit 2>/dev/null || true)" ]; }; then
     log "syncing files/ -> $MOUNT/files/"
-    rsync "${RSYNC_OPTS[@]}" --delete --exclude='.DS_Store' "$STAGING/files/" "$MOUNT/files/"
+    rsync "${RSYNC_OPTS[@]}" --delete --exclude='.DS_Store' "$STAGING/files/" "$MOUNT/files/" \
+        || die "rsync failed: $STAGING/files/ -> $MOUNT/files/ (check free space/permissions on $MOUNT and re-run)"
 fi
 
 # 2. Shared read-only folder -> /srv/shared on the target.
@@ -189,7 +191,8 @@ if [ "$DRY_RUN" = 0 ]; then
 fi
 if [ -d "$STAGING/shared" ] && { [ "$DRY_RUN" = 1 ] || [ -n "$(find "$STAGING/shared" -mindepth 1 -print -quit 2>/dev/null || true)" ]; }; then
     log "syncing shared/ -> $MOUNT/shared/"
-    rsync "${RSYNC_OPTS[@]}" --delete "$STAGING/shared/" "$MOUNT/shared/"
+    rsync "${RSYNC_OPTS[@]}" --delete "$STAGING/shared/" "$MOUNT/shared/" \
+        || die "rsync failed: $STAGING/shared/ -> $MOUNT/shared/ (check free space/permissions on $MOUNT and re-run)"
 fi
 
 # 3. App payload overrides.
@@ -214,7 +217,8 @@ for appdir in "$STAGING/apps"/*/; do
             rm -f "$dest"/*.txz "$dest"/*.tar.gz "$dest"/*.tar.xz
         fi
     fi
-    rsync "${RSYNC_OPTS[@]}" --delete "$appdir" "$dest/"
+    rsync "${RSYNC_OPTS[@]}" --delete "$appdir" "$dest/" \
+        || die "rsync failed: $appdir -> $dest/ (check free space on $MOUNT and re-run)"
 done
 
 # 4. Extra .deb drop-ins: resolve deps on this online workstation, then copy the
@@ -239,11 +243,14 @@ elif [ "${#deb_files[@]}" -gt 0 ]; then
         for deb in "${deb_files[@]}"; do
             args+=(--deb "$deb")
         done
-        "$PROJECT_DIR/scripts/refresh-payload.sh" "${args[@]}"
+        "$PROJECT_DIR/scripts/refresh-payload.sh" "${args[@]}" \
+            || die "refresh-payload.sh failed while resolving staged .deb dependencies; $MOUNT/debs was not updated"
         log "copying updated repo index + extra packages -> $MOUNT/debs/"
-        rsync "${RSYNC_OPTS[@]}" "$PROJECT_DIR/payload/debs/" "$MOUNT/debs/"
+        rsync "${RSYNC_OPTS[@]}" "$PROJECT_DIR/payload/debs/" "$MOUNT/debs/" \
+            || die "rsync failed: $PROJECT_DIR/payload/debs/ -> $MOUNT/debs/ (check free space on $MOUNT and re-run)"
         if [ -f "$PROJECT_DIR/payload/extra-packages.txt" ]; then
-            cp -f "$PROJECT_DIR/payload/extra-packages.txt" "$MOUNT/extra-packages.txt"
+            cp -f "$PROJECT_DIR/payload/extra-packages.txt" "$MOUNT/extra-packages.txt" \
+                || die "failed to copy $PROJECT_DIR/payload/extra-packages.txt to $MOUNT/extra-packages.txt"
             log "extra packages: $(tr '\n' ' ' < "$MOUNT/extra-packages.txt")"
         fi
     fi
