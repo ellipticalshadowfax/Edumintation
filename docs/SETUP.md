@@ -12,7 +12,8 @@ preseed/provision.sh       offline post-install provisioning into /target
 preseed/mint-driver-check.sh  helper on the installed system for missing drivers
 scripts/build-iso.sh       remaster stock ISO (xorriso) → out/linuxmint-22.3-autoinstall.iso
 scripts/refresh-payload.sh build payload/ (local APT repo + apps + files)
-scripts/write-usb.sh       write ISO to USB, add FAT32 MINT_DATA, copy payload
+scripts/write-usb.sh       write ISO to USB, add FAT32 MINT_DATA, copy payload/ISO/tools
+scripts/replicate-usb.sh   clone an installed machine's setup onto a blank USB stick
 scripts/sync-to-stick.sh   copy staging changes onto a mounted MINT_DATA in place
 scripts/test-vm.sh         QEMU/KVM BIOS/UEFI harness (offline, QMP helpers)
 man/                       roff manual pages: one per script plus mint-autoinstall(7)
@@ -21,7 +22,7 @@ docs/SETUP.md              this file
 
 Build artifacts are ignored: `out/`, `payload/`, `staging/`, `scratch/`, `assets/`.
 
-Manual pages are kept in `man/` in the repository only and are not baked into the ISO. View them from the repository root with `man -l man/mint-autoinstall.7` (install flow, logs, offline recovery) or, for a script, `man -l man/write-usb.1` (replace `write-usb` with `build-iso`, `refresh-payload`, `sync-to-stick`, `test-vm` or `mint-driver-check`). Each script's `--help` prints the same options at runtime.
+Manual pages are kept in `man/` in the repository only and are not baked into the ISO. View them from the repository root with `man -l man/mint-autoinstall.7` (install flow, logs, offline recovery) or, for a script, `man -l man/write-usb.1` (replace `write-usb` with `build-iso`, `refresh-payload`, `replicate-usb`, `sync-to-stick`, `test-vm` or `mint-driver-check`). Each script's `--help` prints the same options at runtime.
 
 ## 1. Build host packages (Debian/Ubuntu/Mint)
 
@@ -35,8 +36,9 @@ sudo apt-get install libguestfs-tools
 - `xorriso`, `python3`, `curl`, `unzip`, `dpkg-dev`/`dpkg-scanpackages`, `rsync`, `util-linux` (sfdisk, lsblk, blockdev) build the ISO/payload.
 - `dosfstools` (`mkfs.vfat`) is needed by `write-usb.sh`; `mtools` (`mcopy`/`mmd`/`mdir`) and `qemu-utils` (`qemu-img`) by `test-vm.sh`.
 - **ImageMagick (`convert`) is required** for `test-vm.sh screenshot` PNG output. `tesseract-ocr` is not used by the scripts.
-- `sudo` is needed only for `write-usb.sh` (and installing these packages); the other scripts run as your user.
-- Internet is needed only for `refresh-payload.sh` (and `apt-get install`). Disk space: allow ~6 GB+ for the stock ISO (~3 GB), build ISO (~3.1 GB / ~2.9 GiB), and payload (~1.7 GB).
+- `sudo` is needed for `write-usb.sh` (build host) and `replicate-usb.sh` (installed machine), plus installing these packages; the other build scripts run as your user.
+- Internet is needed only for `refresh-payload.sh` (and `apt-get install`). Disk space on the build host: allow ~6 GB+ for the stock ISO (~3 GB), build ISO (~3.1 GB / ~2.9 GiB), and payload (~1.7 GB); each installed machine keeps a ~4.8 GB retained artifact at `/var/lib/edumintation/`.
+- USB stick: **16 GB minimum** (floor) — ISO partitions ~2.9 GiB + `MINT_DATA` ~4.8 GB (payload ~1.7 GB + ISO copy ~3.1 GB) + 128 MiB margin. `write-usb.sh` refuses smaller devices before writing.
 
 ## 2. Configure packages and sources
 
@@ -59,8 +61,19 @@ What it does (safe to re-run; existing downloads are reused):
 - Downloads the latest stable FreeCAD x86_64 AppImage (tracks GitHub `releases/latest`, unpinned), pinned PrusaSlicer 2.8.1 AppImage, and the official Calibre tarball into `payload/apps/<app>/` with README/sha256.
 - Extracts the Verdad AppImage from `assets/verdad-linux-x86_64.zip` (override with `VERDAD_ZIP=/path/to/zip`) into `payload/apps/verdad/`. This zip is **required** by the default refresh (`assets/*.zip` is gitignored).
 - Mirrors `~/.sword` (if present) into `payload/files/.sword/`.
+- Creates `payload/shared/` and mirrors `staging/shared/` into it when present (existing `payload/shared/` contents are preserved when `staging/shared/` is absent).
 
-Options: extra package names may be passed as positional arguments (`scripts/refresh-payload.sh extra-pkg ...`); `--deb PATH` adds a local `.deb` plus missing dependencies and registers the package; `--skip-files` skips `~/.sword`; `--skip-apps` makes a basic repo-only build (skips FreeCAD/Calibre/Verdad — note provisioning fails on missing Verdad/FreeCAD/PrusaSlicer/Calibre payloads); `-h`/`--help` shows help. Environment: `VERDAD_ZIP`, `CONFIG_FILE`, `PAYLOAD_DIR`, `SCRATCH_DIR`, `SWORD_SRC`.
+Options: extra package names may be passed as positional arguments (`scripts/refresh-payload.sh extra-pkg ...`); `--deb PATH` adds a local `.deb` plus missing dependencies and registers the package; `--skip-files` skips `~/.sword`; `--skip-apps` makes a basic repo-only build (skips FreeCAD/Calibre/Verdad — note provisioning fails on missing Verdad/FreeCAD/PrusaSlicer/Calibre payloads); `--update-base` adds newer base-package versions (see below); `--iso PATH` selects the ISO for `--update-base` (default `out/linuxmint-22.3-autoinstall.iso`); `-h`/`--help` shows help. Environment: `VERDAD_ZIP`, `CONFIG_FILE`, `PAYLOAD_DIR`, `SCRATCH_DIR`, `SWORD_SRC`, `ISO`.
+
+### Optional build-time base updates (`--update-base`)
+
+By default the deployed base packages are the versions frozen in the Linux Mint ISO. To ship newer repository versions without touching the ISO squashfs, build the ISO first and then run:
+
+```bash
+scripts/refresh-payload.sh --update-base --iso out/linuxmint-22.3-autoinstall.iso
+```
+
+`--update-base` extracts `/casper/filesystem.manifest` (minus `filesystem.manifest-remove`) from the ISO with `xorriso`, resolves each package's newer candidate in the throwaway APT state, downloads the newer `.deb`s plus dependencies into `payload/debs/`, drops superseded copies of the same package, and writes `payload/base-updates.tsv` (sorted `name<TAB>version<TAB>sha256` lines). Kernel/boot-chain packages are excluded in v1 (`linux-image*`, `linux-modules*`, `linux-headers*`, `linux-generic*`, `linux-signed*`, `grub*`, `shim*`); `linux-firmware` is included. At install time `provision.sh` installs the listed names from the local repo with `--no-remove` after the normal packages, verifies each is at the recorded version, and aborts on any proposed removal. The replicator uses the `base-updates.tsv` versions as baseline overrides, and the file is retained in `/var/lib/edumintation/payload/`. Measured on the 22.3 build host the update set was ~667 packages / ~0.8 GB in a worst case; a 16 GB stick remains the floor.
 
 ## 4. Build the remastered ISO
 
@@ -83,9 +96,9 @@ lsblk -o NAME,SIZE,MODEL,SERIAL,TRAN,MOUNTPOINT   # identify the stick
 sudo scripts/write-usb.sh --device /dev/sdX --yes
 ```
 
-**Destructive:** this erases the whole device, including any existing `MINT_DATA`. The script displays the disk model/serial/size before writing, dd's the ISO (partitions 1/2), appends a partition after the ISO, formats it FAT32 as `MINT_DATA`, and copies `payload/`. With no arguments it only prints usage.
+**Destructive:** this erases the whole device, including any existing `MINT_DATA`. The script displays the disk model/serial/size before writing, dd's the ISO (partitions 1/2), appends a partition after the ISO, formats it FAT32 as `MINT_DATA`, copies `payload/` (`debs/`, `apps/`, `files/`, `shared/`, plus `extra-packages.txt`/`base-updates.tsv` when present), copies the ISO to `ISO/<name>.iso`, copies `write-usb.sh` and `replicate-usb.sh` into `tools/`, and verifies the ISO copy size. With no arguments it only prints usage. Before the destructive write it refuses a target too small for the ISO partitions + payload + ISO copy + 128 MiB margin (16 GB stick floor).
 
-Options: `--iso PATH`, `--payload DIR`, `--no-copy` (create/format `MINT_DATA` without copying payload), `--device /dev/sdX`, `--yes`, `-h`/`--help`. It refuses to run without `--device` and `--yes`, and refuses targets that are partitions, have mounted filesystems, host the running root filesystem, are not USB/removable, are read-only, or are in use as swap.
+Options: `--iso PATH`, `--payload DIR`, `--no-copy` (create/format `MINT_DATA` without copying payload/ISO/tools), `--device /dev/sdX`, `--yes`, `-h`/`--help`. It refuses to run without `--device` and `--yes`, and refuses targets that are partitions, have mounted filesystems, host the running root filesystem, are not USB/removable, are read-only, or are in use as swap.
 
 The `MINT_DATA` partition slot is the first free slot in the ISO's MBR/GPT tables, so it is usually partition 3 (`/dev/sdX3`) but may differ; mount it by label.
 
@@ -95,12 +108,50 @@ Layout after writing:
 /dev/sdX1  ISO9660   remastered ISO (~3.1 GB / ~2.9 GiB)
 /dev/sdX2  VFAT      EFI System Partition (5 MiB, from ISO)
 /dev/sdX3  FAT32     MINT_DATA (rest of stick; usually sdX3, else first free slot)
+  ISO/<name>.iso      plain copy of the written ISO (~3.1 GB)
   debs/       local APT repo (.deb + Packages.gz)
   apps/verdad, freecad, prusaslicer, calibre; optional apps/comaps/
   files/      mirrored into the admin user's home
   shared/     optional shared files, copied to /srv/shared
+  tools/      replicate-usb.sh, write-usb.sh
   extra-packages.txt  optional package names for drop-in debs
+  base-updates.tsv    optional build-time base package upgrades
 ```
+
+### Retained artifact on installed machines
+
+During provisioning, `provision.sh` copies the deployed artifact from `MINT_DATA` to `/var/lib/edumintation/` on the installed system (~4.8 GB, `root:root`, `go-rwx`):
+
+- `iso/` ← `MINT_DATA/ISO/*.iso` (provisioning fails if `MINT_DATA/ISO/` or a `.iso` file is missing);
+- `payload/` ← `debs/`, `apps/`, `files/`, `shared/`, `extra-packages.txt`, `base-updates.tsv` (when present), plus a generated `inventory.txt` listing every payload file;
+- `tools/` ← `MINT_DATA/tools/` (`replicate-usb.sh`, `write-usb.sh`);
+- `baseline-packages.tsv` ← exact `Package<TAB>Version` list of installed packages after provisioning (`#` comments allowed);
+- `fingerprint.sha256` ← checksums of the ISO(s), `payload/debs/Packages.gz`, `payload/extra-packages.txt`, `payload/base-updates.tsv` (when present), `payload/inventory.txt`, and `baseline-packages.tsv`.
+
+Before copying, provisioning checks that `/target` has space for ISO + payload + a 512 MiB margin and fails with a clear disk-space message if short. The retained copy is treated as read-only golden state; the replicator verifies it against `fingerprint.sha256` and refuses to continue on mismatch.
+
+### Cloning a machine (setup replicator)
+
+On machine 1 (the already-installed reference machine), insert a blank **16 GB+** USB stick and run:
+
+```bash
+lsblk -o NAME,SIZE,MODEL,SERIAL,TRAN,MOUNTPOINT   # identify the stick, e.g. /dev/sdX
+sudo /var/lib/edumintation/tools/replicate-usb.sh --device /dev/sdX
+```
+
+The replicator runs completely offline from the retained artifact (needs root, `xorriso`, `dpkg-deb`, `dpkg-query`, `dpkg-scanpackages`, `dpkg-repack`, `gzip`, and `write-usb.sh` beside it; `whiptail`/`dialog` are optional — plain prompts are used without them). It:
+
+1. verifies the retained artifact (`fingerprint.sha256` and payload inventory);
+2. reads the deployed baseline from `baseline-packages.tsv` (falling back to the ISO manifest minus `manifest-remove` plus the payload's `Packages.gz` and `base-updates.tsv` overrides when no retained baseline is available or a custom `--payload` is given);
+3. reports base-package version drift on machine 1 (version differences and removed baseline packages) — reported, never cloned;
+4. finds installed packages outside the baseline and captures them as `.deb`s from APT's cache, `--deb-dir DIR`, `--deb FILE`, or by repacking with `dpkg-repack`; a package whose `.deb` is missing is listed as unavailable in the chooser (use `--deb-dir`/`--deb` or `--all-packages` to repack missing debs);
+5. computes an offline dependency closure and installability guard against the deployed baseline: a package needing a newer base version, or a `Breaks`/`Conflicts` with the base, is marked unavailable and cannot be selected (base packages are never upgraded);
+6. shows a chooser (whiptail/dialog checklist, with a separate labelled hardware drivers/firmware group selected by default; includes sizes and free-space budget), clones `/srv/shared` by default, and optionally copies `--files DIR` folders into `files/`;
+7. assembles a temporary payload tree (base `debs/` + selected debs, base `apps/`, cloned `shared/`, opt-in `files/`, sorted union `extra-packages.txt`, rebuilt `Packages.gz`) and writes the stick with `write-usb.sh --iso PATH --payload TREE`.
+
+Options: `--deb-dir DIR` and `--deb FILE` (repeatable extra `.deb` sources), `--files DIR` (repeatable; contents copied into `MINT_DATA/files/`, symlinks dereferenced, dotfile/sensitive-dir warnings), `--no-shared` (keep the base payload's `shared/` instead of cloning `/srv/shared`), `--packages-file FILE` (one selected package name per line), `--all-packages` (select all available deltas; repacks missing debs; mutually exclusive with `--packages-file`), `--yes`/`-y` (skip prompts/confirmation; with no selection defaults to all available packages, drivers included), `--keep-work` (keep the temporary payload tree), `--iso PATH`, `--payload DIR`, `--no-tui`, `-h`/`--help`. Without `--yes` it refuses non-interactive runs; without an explicit selection and with no TTY it refuses too.
+
+The new stick has the same layout as a build-host stick, including `ISO/<name>.iso`, `tools/replicate-usb.sh`, `tools/write-usb.sh`, and `shared/`. Install it on machine 2 like any Edumintation stick: provisioning installs the base deployment plus the selected delta packages, copies the cloned `/srv/shared` and any `files/` into the admin home, and retains its own artifact at `/var/lib/edumintation/`, so the new stick and machine 2 can replicate onward.
 
 ## 6. Staging changes without reflashing
 
@@ -118,6 +169,8 @@ staging/
   apps/<app>/       → MINT_DATA/apps/<app>/ (old AppImages/tarballs removed on sync)
   apps/comaps/      → optional prebuilt CoMaps payload (built separately)
 ```
+
+`ISO/` and `tools/` in `MINT_DATA` are written by `write-usb.sh`, not synced from `staging/`; `base-updates.tsv` comes from `refresh-payload.sh --update-base`. `refresh-payload.sh` mirrors `staging/shared/` into `payload/shared/`.
 
 Mount `MINT_DATA` (file manager or `udisksctl mount -b /dev/disk/by-label/MINT_DATA`), then:
 
@@ -181,12 +234,12 @@ Options:
 - `--mode bios|uefi` (default `bios`); `--mode uefi` uses OVMF (`/usr/share/OVMF/OVMF_CODE_4M.fd` + vars).
 - `--name NAME` (work dir `$SCRATCH/mint-vm-<NAME>`), `--work DIR`, `--iso PATH`, `--payload DIR`.
 - `--targets N` (default 1), `--target-size SIZE` (default 40G), `--mem MB` (default 4096), `--smp N` (default 2), `--hold-ms N` (default 100).
-- `--data-size SIZE` (default 512M): the MINT_DATA image is automatically enlarged to payload × 1.5 + 128 MiB when the payload does not fit, so the default 512M is bumped for a full payload.
+- `--data-size SIZE` (default 512M): the MINT_DATA image is automatically enlarged to (payload + ISO) × 1.5 + 128 MiB when they do not fit, so the default 512M is bumped for a full payload and the ISO copy.
 - `--fresh` recreates target disks and the MINT_DATA image. **`--fresh` and `clean` delete VM state/disks; both prompt for confirmation (or require `--yes` non-interactively).**
 - `--yes`, `-h`/`--help`.
 
 Behaviour and helpers:
-- QEMU runs with `-nic none`; the VM has only the ISO, a FAT32 `MINT_DATA` image built from `payload/`, and qcow2 target disk(s). If `payload/` is missing/empty, dummy directories are created.
+- QEMU runs with `-nic none`; the VM has only the ISO, a FAT32 `MINT_DATA` image built from `payload/` with the ISO copied into `ISO/<name>.iso` (so provisioning exercises the retention path), and qcow2 target disk(s). If `payload/` is missing/empty, dummy directories are created; `shared/`, `ISO/` and `tools/` directories exist in the image.
 - `screenshot` requires ImageMagick `convert` to produce the PNG (`import` if present, else `convert`).
 - `check-installed` needs `guestfish` (`libguestfs-tools`) and may fail if the host kernel is unreadable; `boot-installed` is the fallback. `clean` removes the VM work directory (disks included) after the safety check.
 - Test both UEFI and BIOS, offline provisioning, the Cancel path in the disk dialog, and a dirty target disk warning before using a real machine.
@@ -226,6 +279,7 @@ Behaviour and helpers:
 - `preseed/` end-of-install crashes have been reported on some Mint 22.x builds — test the generated ISO in a VM before wiping hardware.
 - Payload changes are limited to what `provision.sh` understands; the ISO itself must be rebuilt only if preseed scripts or boot entries change.
 - The restricted learner account, `0700` admin home, read-only `/srv/shared`, quota, Timekpr-nExT, and hidden launchers are permission-based deterrence, not a security sandbox; physical disk access bypasses them and DNS/web content filtering is out of scope. CoMaps is not included unless its payload is built and placed in `MINT_DATA/apps/comaps/`.
+- Replication reproduces the deployed version, not machine 1's later live state: base-package version drift and removals on machine 1 are reported, not cloned, and delta packages needing a newer base version are marked unavailable. Only `.deb` delta packages, `/srv/shared`, and opt-in `--files` folders are cloned (not `/etc`, credentials, hostname, or arbitrary `/opt` binaries). Build-time base updates exclude kernel/boot-chain packages in v1.
 
 ## 12. Before your first real install
 
@@ -236,13 +290,15 @@ Work through this checklist before writing a stick for real hardware:
 - [ ] **Staging tree:** `mkdir -p staging/{files,shared,debs,apps}` (gitignored and missing on a fresh clone; may be a symlink).
 - [ ] **Payload built:** `scripts/refresh-payload.sh` with the Verdad zip at `assets/verdad-linux-x86_64.zip` (or `VERDAD_ZIP=`); `--skip-apps` only produces a repo-only payload, and provisioning requires Verdad/FreeCAD/PrusaSlicer/Calibre payloads (only CoMaps is optional).
 - [ ] **Payload index:** `payload/debs/Packages.gz` exists and includes `timekpr-next`, `quota`, the educational packages, and the Qt6 runtime packages.
+- [ ] **Optional base updates:** if wanted, `scripts/refresh-payload.sh --update-base --iso out/linuxmint-22.3-autoinstall.iso` ran and `payload/base-updates.tsv` exists (kernel/boot-chain packages stay at ISO versions).
 - [ ] **CoMaps (optional):** if wanted, place the prebuilt payload under `payload/apps/comaps/` or `MINT_DATA/apps/comaps/` (`CoMaps` executable, `share/`, optional `maps/*.mwm`); otherwise provisioning logs a warning and skips it.
 - [ ] **ISO built:** `STOCK_ISO=... scripts/build-iso.sh` produced `out/linuxmint-22.3-autoinstall.iso`.
-- [ ] **VM test (BIOS and UEFI):** `scripts/test-vm.sh start --mode bios --fresh --data-size 3G` (and `--mode uefi`), complete the dialogs, let provisioning finish. `--data-size` auto-enlarges to payload × 1.5 + 128 MiB if needed.
+- [ ] **VM test (BIOS and UEFI):** `scripts/test-vm.sh start --mode bios --fresh --data-size 3G` (and `--mode uefi`), complete the dialogs, let provisioning finish. `--data-size` auto-enlarges to (payload + ISO) × 1.5 + 128 MiB if needed, and the VM's `MINT_DATA` includes `ISO/<name>.iso` for the retention path.
 - [ ] **Provisioning log clean:** `/target/var/log/mint-autoinstall.log` shows `PASS:` lines from `verify_restricted_setup` (uid/groups, `0700` homes, `/srv/shared` read-only for the restricted learner and writable for admin, quota active, `timekpr.service`/`timekprd.service` enabled, tool/config/desktop/polkit present).
 - [ ] **Post-install checks in the VM:** both logins work, greeter lists both accounts, auto-login off; restricted learner cannot `sudo`, cannot read `/home/<admin>`, can read `/srv/shared` but not write; **Set User Storage Limit** is available to admin, accepts the admin «redacted:secret-source», shows usage, and applies a new limit (hidden from the restricted learner); `(SU) Timekpr-nExT Control Panel` opens; educational apps launch offline; CoMaps loads if supplied.
 - [ ] **Write the stick:** `lsblk` to identify the device, then `sudo scripts/write-usb.sh --device /dev/sdX --yes` (**destroys the whole device and any existing `MINT_DATA`**).
-- [ ] **Verify the stick:** re-read the partition table, confirm the FAT32 `MINT_DATA` partition (usually `sdX3`, else first free slot), and check `debs/Packages.gz`, `apps/`, `files/`, `shared/` are present.
+- [ ] **Verify the stick:** re-read the partition table, confirm the FAT32 `MINT_DATA` partition (usually `sdX3`, else first free slot), and check `ISO/<name>.iso`, `debs/Packages.gz`, `apps/`, `files/`, `shared/`, and `tools/replicate-usb.sh`/`tools/write-usb.sh` are present.
 - [ ] **First real install:** after the first successful install, log in as admin: set Timekpr-nExT limits, review the learner's storage limit, and copy course files into `/srv/shared`.
+- [ ] **Retained artifact / cloning:** `/var/lib/edumintation/` exists (`root:root`, `go-rwx`) with `iso/`, `payload/`, `tools/`, `baseline-packages.tsv`, and `fingerprint.sha256`; on a machine with a blank 16 GB+ stick, `sudo /var/lib/edumintation/tools/replicate-usb.sh --device /dev/sdX` writes a clone stick.
 
 See the README's Troubleshooting and Flags/environment-variable sections for recovery steps and script options.

@@ -2,6 +2,14 @@
 # Write the remastered ISO to a USB stick and add a FAT32 MINT_DATA partition
 # in the first free partition slot (usually 3).
 #
+# MINT_DATA carries the payload (debs/, apps/, files/, shared/), a plain copy
+# of the ISO in ISO/<name>.iso, and the replicator tools in tools/ (write-usb.sh
+# and replicate-usb.sh copied from this script's own directory).
+#
+# SIZE FLOOR: the target must hold the ISO partitions plus the payload, the ISO
+# file copy in MINT_DATA, and a 128 MiB margin. A 16 GB stick is the practical
+# minimum; the pre-flight check refuses smaller devices before any write.
+#
 # SAFETY: With no arguments (or --help) this script only prints usage and does
 # nothing. Writing requires BOTH an explicit whole-disk --device /dev/sdX and
 # --yes (or -y), must run as root, and refuses mounted disks or the host root
@@ -27,7 +35,12 @@ first free partition slot (usually 3):
   2. append the MINT_DATA partition in the first free slot (usually 3) after
      the ISO, type 0x0c, 1 MiB aligned
   3. mkfs.vfat -F32 -n MINT_DATA on that partition
-  4. mount it and copy payload/ (debs/, apps/, files/)
+  4. mount it and copy payload/ (debs/, apps/, files/, shared/), copy the ISO
+     to ISO/<name>.iso, and copy the replicator tools to tools/
+  5. verify the ISO copy size and unmount
+
+The target must hold the ISO partitions plus payload/ + the ISO file copy
+(~3.1 GB) in MINT_DATA + a 128 MiB margin; 16 GB is the practical floor.
 
 Options:
   --device /dev/sdX   Whole-disk block device to overwrite (REQUIRED, DESTRUCTIVE)
@@ -173,6 +186,7 @@ command -v rsync >/dev/null 2>&1 || command -v cp >/dev/null 2>&1 || die "rsync 
 
 [ -f "$ISO" ] || die "ISO not found: $ISO"
 ISO_BYTES="$(stat -c %s -- "$ISO")" || die "cannot stat ISO: $ISO"
+ISO_NAME="$(basename -- "$ISO")"
 MIN_ISO_BYTES=$(( 1024 * 1024 ))
 [ "$ISO_BYTES" -ge "$MIN_ISO_BYTES" ] \
     || die "ISO is too small to be a hybrid image: $ISO ($ISO_BYTES bytes, need at least $MIN_ISO_BYTES)"
@@ -260,6 +274,20 @@ if [ "$DEV_BYTES" -lt "$REQUIRED_BYTES" ]; then
     die "$DEVICE is too small: ${DEV_BYTES} bytes, need at least ${REQUIRED_BYTES} bytes for ISO + MINT_DATA"
 fi
 
+# Pre-flight free-space check for MINT_DATA before the destructive dd:
+# available bytes after the ISO partitions must cover the ISO file copy
+# (ISO_BYTES, written into MINT_DATA/ISO/), the payload directory, and a
+# 128 MiB margin. A 16 GB stick is the practical floor.
+MINT_AVAIL_BYTES=$(( DEV_BYTES - START_SECTOR * 512 ))
+if [ "$COPY_PAYLOAD" -eq 1 ]; then
+    PAYLOAD_BYTES="$(du -sb -- "$PAYLOAD" | awk '{print $1}')" \
+        || die "du failed sizing payload directory: $PAYLOAD"
+    MINT_REQUIRED_BYTES=$(( ISO_BYTES + PAYLOAD_BYTES + 128 * 1024 * 1024 ))
+    if [ "$MINT_AVAIL_BYTES" -lt "$MINT_REQUIRED_BYTES" ]; then
+        die "$DEVICE is too small for MINT_DATA: ${MINT_AVAIL_BYTES} bytes available after the ISO, need at least ${MINT_REQUIRED_BYTES} bytes for ISO copy (${ISO_BYTES}) + payload (${PAYLOAD_BYTES}) + 128 MiB margin (16 GB stick is the practical floor)"
+    fi
+fi
+
 # Partition device node for the chosen partition number (sdX3, mmcblk0p3, ...).
 case "$DEVICE" in
     *[0-9]) PART_DEV="${DEVICE}p${PART_NUM}" ;;
@@ -276,7 +304,7 @@ info "  Device size:      $DEV_BYTES bytes"
 info "  Partition:        $PART_NUM (start sector $START_SECTOR, 1 MiB aligned, type 0x0c)"
 info "  MINT_DATA device: $PART_DEV (mkfs.vfat -F32 -n MINT_DATA)"
 if [ "$COPY_PAYLOAD" -eq 1 ]; then
-    info "  Payload:          $PAYLOAD -> $PART_DEV/"
+    info "  Payload:          $PAYLOAD -> $PART_DEV/ (plus ISO/$ISO_NAME and tools/)"
 else
     info "  Payload:          skipped (--no-copy)"
 fi
@@ -456,8 +484,8 @@ if [ "$COPY_PAYLOAD" -eq 1 ]; then
     info "Mounting $PART_DEV at $MNT"
     mount "$PART_DEV" "$MNT" \
         || die "failed to mount $PART_DEV at $MNT (check 'dmesg | tail' for the filesystem error)"
-    mkdir -p "$MNT/debs" "$MNT/apps" "$MNT/files" \
-        || die "failed to create debs/apps/files directories in $MNT (check free space on $PART_DEV)"
+    mkdir -p "$MNT/debs" "$MNT/apps" "$MNT/files" "$MNT/shared" "$MNT/ISO" "$MNT/tools" \
+        || die "failed to create debs/apps/files/shared/ISO/tools directories in $MNT (check free space on $PART_DEV)"
     info "Copying payload from $PAYLOAD"
     # FAT32 has no symlinks/permissions: dereference symlinks, don't copy modes.
     if command -v rsync >/dev/null 2>&1; then
@@ -466,6 +494,30 @@ if [ "$COPY_PAYLOAD" -eq 1 ]; then
     else
         cp -rL --no-preserve=mode,ownership "$PAYLOAD"/. "$MNT"/ \
             || die "cp failed copying payload $PAYLOAD -> $PART_DEV (check free space on MINT_DATA; payload may be incomplete)"
+    fi
+    info "Copying ISO to $MNT/ISO/$ISO_NAME"
+    cp -- "$ISO" "$MNT/ISO/$ISO_NAME" \
+        || die "cp failed copying ISO $ISO -> $PART_DEV/ISO/$ISO_NAME (check free space on MINT_DATA)"
+    [ -f "$MNT/ISO/$ISO_NAME" ] \
+        || die "ISO copy missing after cp: $PART_DEV/ISO/$ISO_NAME"
+    ISO_COPY_BYTES="$(stat -c %s -- "$MNT/ISO/$ISO_NAME")" \
+        || die "cannot stat ISO copy: $MNT/ISO/$ISO_NAME"
+    [ "$ISO_COPY_BYTES" -eq "$ISO_BYTES" ] \
+        || die "ISO copy size mismatch on $PART_DEV: got $ISO_COPY_BYTES bytes, expected $ISO_BYTES"
+    info "Copying replicator tools from $SCRIPT_DIR to $MNT/tools"
+    cp -- "$SCRIPT_DIR/write-usb.sh" "$MNT/tools/write-usb.sh" \
+        || die "cp failed copying $SCRIPT_DIR/write-usb.sh -> $PART_DEV/tools/"
+    if [ -f "$SCRIPT_DIR/replicate-usb.sh" ]; then
+        cp -- "$SCRIPT_DIR/replicate-usb.sh" "$MNT/tools/replicate-usb.sh" \
+            || die "cp failed copying $SCRIPT_DIR/replicate-usb.sh -> $PART_DEV/tools/"
+    else
+        info "WARNING: $SCRIPT_DIR/replicate-usb.sh not found; MINT_DATA/tools/ will lack the replicator"
+    fi
+    chmod +x "$MNT/tools/write-usb.sh" 2>/dev/null \
+        || info "NOTE: could not chmod +x $PART_DEV/tools/write-usb.sh (FAT32 ignores POSIX modes)"
+    if [ -f "$MNT/tools/replicate-usb.sh" ]; then
+        chmod +x "$MNT/tools/replicate-usb.sh" 2>/dev/null \
+            || info "NOTE: could not chmod +x $PART_DEV/tools/replicate-usb.sh (FAT32 ignores POSIX modes)"
     fi
     sync
     umount "$MNT" \
@@ -477,3 +529,4 @@ fi
 sync
 info "Done. Device $DEVICE now has: ISO partitions 1/2 and partition $PART_NUM (MINT_DATA)."
 info "Note: the ISO runs from partition 1/2; MINT_DATA is mounted by label at install time."
+info "MINT_DATA contains payload/, ISO/$ISO_NAME, and tools/ (write-usb.sh, replicate-usb.sh)."

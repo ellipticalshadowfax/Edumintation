@@ -1,0 +1,258 @@
+.TH REPLICATE-USB 1 "2026-12-17" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+replicate\-usb.sh \- clone an installed machine's deployed setup onto a blank USB stick
+.SH SYNOPSIS
+.B replicate\-usb.sh
+.B \-\-device
+.I /dev/sdX
+.RI [ options ]
+.SH DESCRIPTION
+.B replicate\-usb.sh
+builds a new bootable Edumintation installer stick on an installed machine by
+reading the deployed artifact retained at
+.I /var/lib/edumintation
+and combining it with packages, shared files, and optionally admin files from
+the running system. Everything is offline: no network, build\-host checkout,
+or original stick is needed.
+.PP
+The retained artifact contains:
+.TP
+.I /var/lib/edumintation/iso/
+The installer ISO(s) (\fI*.iso\fR).
+.TP
+.I /var/lib/edumintation/payload/
+Base payload: \fIdebs/\fR, \fIapps/\fR, \fIfiles/\fR, \fIshared/\fR,
+\fIextra\-packages.txt\fR, \fIbase\-updates.tsv\fR when present, and
+\fIinventory.txt\fR.
+.TP
+.I /var/lib/edumintation/tools/
+\fBreplicate\-usb.sh\fR and \fBwrite\-usb.sh\fR copied from the install stick.
+.TP
+.I /var/lib/edumintation/baseline\-packages.tsv
+Exact installed \fIPackage\fR<TAB>\fIVersion\fR list after provisioning
+(\fI#\fR comments allowed).
+.TP
+.I /var/lib/edumintation/fingerprint.sha256
+SHA\-256 checksums of the golden files; the retained directory is
+\fBroot:root\fR with mode \fBgo\-rwx\fR (~4.8 GB total).
+.PP
+When the default retained artifact is used, the script verifies it against
+\fIfingerprint.sha256\fR and the payload against \fIpayload/inventory.txt\fR,
+and refuses to continue on a mismatch. Custom
+.B \-\-iso
+or
+.B \-\-payload
+paths skip that verification and emit a warning.
+.PP
+Baseline and delta:
+the deployed baseline comes from \fIbaseline\-packages.tsv\fR; when it is
+absent or a custom \fB\-\-payload\fR is given it is derived from the ISO's
+\fI/casper/filesystem.manifest\fR minus \fIfilesystem.manifest\-remove\fR,
+plus the payload's \fIdebs/Packages.gz\fR (and
+\fIbase\-updates.tsv\fR version overrides when present). Installed packages
+whose names are not in the baseline are delta candidates. Baseline package
+version drift and missing/removed baseline packages on this machine are
+reported, never cloned; the replica targets the deployed version.
+.PP
+Candidate \fI.deb\fRs are looked up in \fI/var/cache/apt/archives\fR, each
+.B \-\-deb\-dir
+directory, and each
+.B \-\-deb
+file; a package whose deb cannot be found or whose version differs is
+reported, and missing debs can be rebuilt with
+.BR dpkg\-repack .
+Dependencies outside the baseline are added to the delta automatically when
+their debs are available. An offline installability guard checks each
+selected package against the deployed baseline: a package that requires a
+newer baseline package version, or that \fIBreaks\fR or \fIConflicts\fR with
+the baseline, is marked unavailable and cannot be selected. Base packages are
+never upgraded.
+.PP
+Hardware drivers/firmware delta packages (for example \fInvidia*\fR,
+\fIfirmware*\fR, \fI*\-microcode\fR, \fIlinux\-image*\fR,
+\fIlinux\-modules*\fR, \fIlinux\-headers*\fR, \fIlinux\-generic*\fR,
+\fI*\-dkms\fR, and packages in kernel/firmware sections) are shown in a
+separate labelled chooser group, selected by default, and installed as
+ordinary delta debs.
+.PP
+The chooser is a whiptail/dialog checklist when available (plain prompts with
+.B \-\-no\-tui
+or when no dialog tool is installed), showing sizes and a free\-space budget.
+By default the contents of \fI/srv/shared\fR replace \fIshared/\fR in the new
+payload (use
+.B \-\-no\-shared
+to keep the base payload's \fIshared/\fR). The base payload's \fIfiles/\fR
+is not carried over; only folders given with
+.B \-\-files
+are copied into \fIfiles/\fR, with symlinks dereferenced.
+.PP
+The script assembles a temporary payload tree (base \fIdebs/\fR plus selected
+deltas, base \fIapps/\fR, the chosen \fIshared/\fR and \fIfiles/\fR, a sorted
+union \fIextra\-packages.txt\fR, and a freshly rebuilt \fIdebs/Packages.gz\fR),
+checks device safety and stick size (ISO + payload + 128 MiB margin), then
+invokes
+.BR write\-usb.sh
+with
+.BR \-\-device ,
+.BR \-\-iso ,
+.BR \-\-payload ,
+and
+.BR \-\-yes .
+The resulting stick carries \fIISO/\fR, \fItools/\fR and the payload, and can
+be used on the next machine exactly like any Edumintation stick. The
+temporary work tree is removed after a successful write unless
+.B \-\-keep\-work
+is given; on failure it is left for troubleshooting.
+.PP
+Run as root (\fBsudo\fR or \fBpkexec\fR). Requires \fBxorriso\fR, \fBdpkg\fR,
+\fBdpkg\-deb\fR, \fBdpkg\-query\fR, \fBdpkg\-scanpackages\fR,
+\fBdpkg\-repack\fR, \fBgzip\fR, \fBsha256sum\fR, \fBblockdev\fR, \fBlsblk\fR,
+\fBfindmnt\fR, \fBswapon\fR, \fBfind\fR, \fBstat\fR, \fBdu\fR, \fBrsync\fR or
+\fBcp\fR, and \fBwrite\-usb.sh\fR beside the script.
+.SH OPTIONS
+.TP
+.BI \-\-device " /dev/sdX"
+Whole USB/removable disk to overwrite. Required and destructive. Must be an
+absolute \fI/dev/...\fR path to a block device that is not a partition, not
+read\-only, not the root disk, not mounted, and not in use as swap.
+.TP
+.BI \-\-iso " PATH"
+Installer ISO to write (default: the first \fI*.iso\fR in
+.IR /var/lib/edumintation/iso ,
+else
+.IR /var/lib/edumintation/iso/linuxmint\-22\.3\-autoinstall\.iso ).
+.TP
+.BI \-\-payload " DIR"
+Base payload directory (default:
+.IR /var/lib/edumintation/payload ).
+.TP
+.BI \-\-deb\-dir " DIR"
+Additional directory containing \fI.deb\fR files to index. May be given more
+than once.
+.TP
+.BI \-\-deb " FILE"
+Additional \fI.deb\fR file. May be given more than once.
+.TP
+.BI \-\-files " DIR"
+Folder whose contents are copied into the new payload's \fIfiles/\fR
+(installed into the admin home). May be given more than once; symlinks are
+dereferenced and dotfiles/sensitive directories produce warnings.
+.TP
+.B \-\-no\-shared
+Keep the base payload's \fIshared/\fR instead of cloning \fI/srv/shared\fR.
+.TP
+.B \-\-no\-tui
+Use plain prompts instead of whiptail/dialog.
+.TP
+.BI \-\-packages\-file " FILE"
+Read selected package names from \fIFILE\fR, one per line. Names must be
+installed delta candidates that are available and installable against the
+baseline. Mutually exclusive with \fB\-\-all\-packages\fR.
+.TP
+.B \-\-all\-packages
+Select all available delta packages (including the hardware drivers/firmware
+group) and repack missing debs when possible. Mutually exclusive with
+\fB\-\-packages\-file\fR.
+.TP
+.BR \-\-yes ", " \-y
+Non\-interactive: skip prompts and the write confirmation. With no explicit
+package selection it defaults to all available packages (drivers included).
+Required when stdin is not a TTY.
+.TP
+.B \-\-keep\-work
+Keep the temporary work/payload tree after success.
+.TP
+.BR \-h ", " \-\-help
+Show help and exit. With no arguments the script prints usage and exits
+without touching any device.
+.SH ENVIRONMENT
+.TP
+.BR TMPDIR " (default: " "/tmp" ")"
+Parent directory for the temporary work tree
+(\fBTMPDIR/replicate\-usb.XXXXXX\fR).
+.SH FILES
+.TP
+.I /var/lib/edumintation/
+Retained deployed artifact (\fBroot:root\fR, \fBgo\-rwx\fR):
+\fIiso/\fR, \fIpayload/\fR, \fItools/\fR, \fIbaseline\-packages.tsv\fR and
+\fIfingerprint.sha256\fR.
+.TP
+.I /var/lib/edumintation/iso/
+Retained installer ISO(s).
+.TP
+.I /var/lib/edumintation/payload/
+Retained base payload (\fIdebs/\fR, \fIapps/\fR, \fIfiles/\fR,
+\fIshared/\fR, \fIextra\-packages.txt\fR, \fIbase\-updates.tsv\fR,
+\fIinventory.txt\fR).
+.TP
+.I /var/lib/edumintation/tools/
+Retained \fBreplicate\-usb.sh\fR and \fBwrite\-usb.sh\fR.
+.TP
+.I /var/lib/edumintation/baseline\-packages.tsv
+Exact post\-provision \fIPackage\fR<TAB>\fIVersion\fR baseline.
+.TP
+.I /var/lib/edumintation/fingerprint.sha256
+SHA\-256 checksums of the retained golden files.
+.TP
+.I /srv/shared
+Live shared folder; cloned into the new stick's \fIshared/\fR by default.
+.TP
+.I /var/cache/apt/archives/
+Default source of candidate \fI.deb\fR files.
+.TP
+.I MINT_DATA
+Stick partition written by \fBwrite\-usb.sh\fR, containing
+\fIISO/<name>.iso\fR, \fIdebs/\fR, \fIapps/\fR, \fIfiles/\fR, \fIshared/\fR,
+\fItools/\fR, \fIextra\-packages.txt\fR and \fIbase\-updates.tsv\fR when
+applicable.
+.SH EXIT STATUS
+.TP
+.B 0
+Stick written successfully, or help/usage shown.
+.TP
+.B 1
+Error: not root, missing required tool or ISO/payload, retained artifact
+verification failed, device rejected by a safety check, unavailable
+selection, write\-usb.sh failure, or user abort.
+.TP
+.B 2
+Invalid command\-line usage (missing/invalid \fB\-\-device\fR, unknown option,
+conflicting \fB\-\-all\-packages\fR/\fB\-\-packages\-file\fR).
+.SH EXAMPLES
+Clone onto a blank stick with the interactive chooser:
+.PP
+.nf
+lsblk -o NAME,SIZE,MODEL,SERIAL,TRAN,MOUNTPOINT
+sudo /var/lib/edumintation/tools/replicate-usb.sh --device /dev/sdX
+.fi
+.PP
+Select packages from a file non\-interactively, including extra deb and admin
+file folders:
+.PP
+.nf
+sudo scripts/replicate-usb.sh --device /dev/sdX \\
+  --deb-dir /root/extra-debs --files /home/admin/course-folder \\
+  --packages-file extras.txt --yes
+.fi
+.PP
+Clone everything available (repacking missing debs) and keep the work tree:
+.PP
+.nf
+sudo scripts/replicate-usb.sh --device /dev/sdX --all-packages --yes --keep-work
+.fi
+.PP
+Show help:
+.PP
+.nf
+scripts/replicate-usb.sh --help
+.fi
+.SH SEE ALSO
+.BR write\-usb (1),
+.BR refresh\-payload (1),
+.BR build\-iso (1),
+.BR sync\-to\-stick (1),
+.BR mint\-autoinstall (7),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

@@ -432,6 +432,88 @@ apt_local_stage() {
     done
     log "All requested packages installed: ${install_pkgs[*]}"
 
+    # Apply build-time base package upgrades recorded in base-updates.tsv
+    # (refresh-payload.sh --update-base). Explicit install of exactly the listed
+    # names from the local offline repo; never apt-get upgrade/dist-upgrade.
+    if [ -f "$DATA_MNT/base-updates.tsv" ]; then
+        local -a base_names=() base_versions=()
+        local base_tsv="$DATA_MNT/base-updates.tsv"
+        local name ver rest i expected got apt_out apt_rc removed_pkg
+
+        while IFS=$'\t' read -r name ver rest || [ -n "${name:-}" ]; do
+            name="${name%$'\r'}"
+            ver="${ver%$'\r'}"
+            [ -n "$name" ] || continue
+            case "$name" in \#*) continue ;; esac
+            if ! printf '%s\n' "$name" | grep -Eq '^[a-z0-9][a-z0-9+.-]+$'; then
+                fail "Invalid package name in base-updates.tsv: $name"
+                return 1
+            fi
+            if [ -z "$ver" ]; then
+                fail "Missing version for package $name in base-updates.tsv"
+                return 1
+            fi
+            base_names+=("$name")
+            base_versions+=("$ver")
+        done < "$base_tsv"
+
+        if [ "${#base_names[@]}" -gt 0 ]; then
+            log "Applying base package updates from base-updates.tsv: ${base_names[*]}"
+            log "RUN: chroot $TARGET apt-get install (base-updates.tsv): ${base_names[*]}"
+            apt_out="$(chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none \
+                apt-get -y --no-install-recommends --no-remove \
+                    -o Dpkg::Options::=--force-confdef \
+                    -o Dpkg::Options::=--force-confold \
+                    -o Acquire::Retries=0 \
+                    install "${base_names[@]}" 2>&1)"
+            apt_rc=$?
+            [ -n "$apt_out" ] && printf '%s\n' "$apt_out" >>"$LOG" 2>/dev/null || true
+
+            removed_pkg="$(printf '%s\n' "$apt_out" | awk '
+                /^Remv / { print $2; exit }
+                /following packages will be REMOVED/ { inrem=1; next }
+                inrem && /^[[:space:]]+[^[:space:]]/ { print $1; exit }
+                inrem && !/^[[:space:]]/ { exit }
+            ')"
+            if [ -n "$removed_pkg" ] || printf '%s\n' "$apt_out" | grep -q 'will be REMOVED'; then
+                fail "base-updates.tsv install would remove package ${removed_pkg:-<unnamed>}; aborting (apt-get --no-remove)"
+                return 1
+            fi
+            if [ "$apt_rc" -ne 0 ]; then
+                local -a unmet=()
+                for i in "${!base_names[@]}"; do
+                    name="${base_names[$i]}"
+                    expected="${base_versions[$i]}"
+                    got="$(chroot "$TARGET" dpkg-query -W -f='${Version}' "$name" 2>/dev/null || true)"
+                    if [ "$got" != "$expected" ]; then
+                        unmet+=("$name (installed '${got:-none}', expected '$expected')")
+                    fi
+                done
+                if [ "${#unmet[@]}" -gt 0 ]; then
+                    fail "Offline apt-get install failed for base-updates.tsv; package(s) not at recorded version: ${unmet[*]}"
+                else
+                    fail "Offline apt-get install failed for base-updates.tsv packages: ${base_names[*]}"
+                fi
+                return 1
+            fi
+
+            for i in "${!base_names[@]}"; do
+                name="${base_names[$i]}"
+                expected="${base_versions[$i]}"
+                got="$(chroot "$TARGET" dpkg-query -W -f='${Version}' "$name" 2>/dev/null || true)"
+                if [ "$got" != "$expected" ]; then
+                    fail "Base package $name is installed at version '${got:-<not installed>}', expected '$expected' from base-updates.tsv"
+                    return 1
+                fi
+            done
+            log "All base-updates.tsv packages installed at recorded versions: ${base_names[*]}"
+        else
+            log "base-updates.tsv present but contains no package entries"
+        fi
+    else
+        log "MINT_DATA/base-updates.tsv not present; no base package upgrades to apply"
+    fi
+
     # Remove temporary local source and lists; restore the target's network sources.
     rm -f "$LOCAL_LIST" 2>/dev/null || true
     restore_network_sources || { fail "Failed to restore network APT sources from $SRC_BACKUP"; return 1; }
@@ -1904,6 +1986,150 @@ LIBREOFFICE_LIST
 }
 
 # ---------------------------------------------------------------------------
+# Retained deployed artifact (/var/lib/edumintation)
+# ---------------------------------------------------------------------------
+retain_deployed_artifact() {
+    local dest="$TARGET/var/lib/edumintation"
+    local iso_dir="$DATA_MNT/ISO"
+    local f base item sz bytes
+    local -a iso_files=()
+    local -a payload_items=(debs apps files shared extra-packages.txt base-updates.tsv)
+    local iso_bytes=0 payload_bytes=0 free_bytes=0 required_bytes=0
+    local margin_bytes=536870912
+    local dpkg_out=""
+    local -a fp_paths=()
+
+    if [ ! -d "$iso_dir" ]; then
+        fail "MINT_DATA/ISO/ is missing: the stick was not built with write-usb.sh (spec D3 requires MINT_DATA/ISO/<name>.iso)"
+        return 1
+    fi
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        iso_files+=("$f")
+    done < <(find "$iso_dir" -maxdepth 1 -type f -name '*.iso' 2>/dev/null | LC_ALL=C sort)
+    if [ "${#iso_files[@]}" -eq 0 ]; then
+        fail "No *.iso file found in $iso_dir: the stick was not built with write-usb.sh (spec D3)"
+        return 1
+    fi
+
+    # Disk-space preflight: free bytes >= ISO + payload (excluding ISO) + 512 MiB.
+    for f in "${iso_files[@]}"; do
+        sz="$(stat -c '%s' "$f" 2>/dev/null || echo 0)"
+        case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+        iso_bytes=$((iso_bytes + sz))
+    done
+    for item in "${payload_items[@]}"; do
+        if [ -e "$DATA_MNT/$item" ]; then
+            bytes="$(du -sb "$DATA_MNT/$item" 2>/dev/null | awk 'NR==1 {print $1}')"
+            case "$bytes" in
+                ''|*[!0-9]*)
+                    fail "Could not determine size of $DATA_MNT/$item for retained artifact disk check"
+                    return 1
+                    ;;
+            esac
+            payload_bytes=$((payload_bytes + bytes))
+        fi
+    done
+    free_bytes="$(df -PB1 "$TARGET" 2>/dev/null | awk 'NR==2 {print $4}')"
+    case "$free_bytes" in
+        ''|*[!0-9]*)
+            fail "Could not determine free space on $TARGET filesystem for retained artifact"
+            return 1
+            ;;
+    esac
+    required_bytes=$((iso_bytes + payload_bytes + margin_bytes))
+    if [ "$free_bytes" -lt "$required_bytes" ]; then
+        fail "Insufficient disk space on $TARGET for retained artifact: need ${required_bytes} bytes (ISO ${iso_bytes} + payload ${payload_bytes} + 512 MiB margin), only ${free_bytes} bytes free"
+        return 1
+    fi
+    log "Retained artifact disk check OK: need ${required_bytes} bytes, ${free_bytes} free on $TARGET"
+
+    # Idempotent on provisioning retry: the retained copy is a root-owned cache.
+    log "Retaining deployed artifact in $dest (rebuilding any previous copy)"
+    rm -rf "$dest" || { fail "Could not remove previous retained artifact at $dest"; return 1; }
+    mkdir -p "$dest/iso" "$dest/payload" "$dest/tools" || { fail "Could not create $dest directories"; return 1; }
+
+    for f in "${iso_files[@]}"; do
+        base="${f##*/}"
+        run_cmd cp -a "$f" "$dest/iso/$base" || { fail "Could not copy ISO $f to $dest/iso/"; return 1; }
+    done
+    log "Copied installer ISO(s) to $dest/iso/: ${iso_files[*]}"
+
+    for item in "${payload_items[@]}"; do
+        if [ -e "$DATA_MNT/$item" ]; then
+            run_cmd cp -a "$DATA_MNT/$item" "$dest/payload/" \
+                || { fail "Could not copy payload item $item into $dest/payload/"; return 1; }
+        else
+            log "Payload item $item not present in $DATA_MNT; skipping"
+        fi
+    done
+    if [ ! -f "$dest/payload/debs/Packages.gz" ]; then
+        fail "Retained payload is missing debs/Packages.gz after copy"
+        return 1
+    fi
+
+    if [ -d "$DATA_MNT/tools" ]; then
+        run_cmd cp -a "$DATA_MNT/tools/." "$dest/tools/" \
+            || { fail "Could not copy MINT_DATA/tools/ into $dest/tools/"; return 1; }
+    else
+        log "WARNING: MINT_DATA/tools/ not present; retained artifact has empty tools/"
+    fi
+
+    # Final installed package state of the target (status ii only), TSV.
+    if ! dpkg_out="$(chroot "$TARGET" dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Version}\n' 2>>"$LOG")"; then
+        fail "Could not query target dpkg state for baseline-packages.tsv"
+        return 1
+    fi
+    if [ -z "$dpkg_out" ]; then
+        fail "dpkg-query returned no package state for baseline-packages.tsv"
+        return 1
+    fi
+    {
+        printf '# baseline-packages.tsv - installed package state of target after provisioning\n'
+        printf '# source: chroot %s dpkg-query -W (status ii only); generated: %s\n' \
+            "$TARGET" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+        printf '%s\n' "$dpkg_out" | awk -F'\t' '$1 ~ /^ii/ { print $2 "\t" $3 }' | LC_ALL=C sort
+    } > "$dest/baseline-packages.tsv" || { fail "Could not write $dest/baseline-packages.tsv"; return 1; }
+    if ! grep -q '^[^#]' "$dest/baseline-packages.tsv"; then
+        fail "baseline-packages.tsv contains no installed packages"
+        return 1
+    fi
+
+    # Inventory of regular files under payload/ (relative paths, excluding itself).
+    (
+        cd "$dest/payload" || exit 1
+        find . -type f ! -path './inventory.txt' -printf '%P\n' | LC_ALL=C sort
+    ) > "$dest/payload/inventory.txt" || { fail "Could not write $dest/payload/inventory.txt"; return 1; }
+
+    # Fingerprint of the retained golden artifact (paths relative to its root).
+    fp_paths=()
+    for f in "${iso_files[@]}"; do
+        base="${f##*/}"
+        fp_paths+=("iso/$base")
+    done
+    fp_paths+=(payload/debs/Packages.gz)
+    if [ -f "$dest/payload/extra-packages.txt" ]; then
+        fp_paths+=(payload/extra-packages.txt)
+    fi
+    if [ -f "$dest/payload/base-updates.tsv" ]; then
+        fp_paths+=(payload/base-updates.tsv)
+    fi
+    fp_paths+=(payload/inventory.txt baseline-packages.tsv)
+    (
+        cd "$dest" || exit 1
+        sha256sum "${fp_paths[@]}"
+    ) > "$dest/fingerprint.sha256" || { fail "Could not write $dest/fingerprint.sha256"; return 1; }
+
+    run_cmd chown -R root:root "$dest" || { fail "Could not chown $dest to root:root"; return 1; }
+    run_cmd chmod -R go-rwx "$dest" || { fail "Could not restrict permissions on $dest"; return 1; }
+    # FAT32 carries no POSIX execute bit; make the retained replicator scripts
+    # runnable regardless of the mode copied from MINT_DATA/tools/.
+    find "$dest/tools" -type f -name '*.sh' -exec chmod u+x {} + 2>/dev/null || true
+    log "Retained deployed artifact ready at $dest (root:root, go-rwx, fingerprint.sha256 written)"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Main attempt / retry flow
 # ---------------------------------------------------------------------------
 attempt() {
@@ -1948,6 +2174,12 @@ attempt() {
     install_comaps || return 1
     install_driver_check || return 1
     install_ppa_config || return 1
+
+    # Retain the deployed artifact on the target disk once packages (including
+    # base-updates.tsv) are final and shared setup has completed. Runs before
+    # quota sizing so the restricted-learner free-space calculation accounts
+    # for the ~4.8 GB retained copy.
+    retain_deployed_artifact || return 1
 
     # Quota is sized from free space, so it must run AFTER the app payloads are
     # installed (they consume space under /opt); otherwise the restricted

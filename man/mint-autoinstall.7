@@ -59,9 +59,16 @@ after the OS has been copied to
 .IR /target ).
 It runs in the live environment as root and works only from the
 .B MINT_DATA
-partition on the stick: local APT repository and packages, apps, files,
-shared folder, restricted learner, permissions, quota, Timekpr\-nExT and
-verification. It is idempotent and re\-runnable against an existing
+partition on the stick: local APT repository and packages (including any
+build\-time base upgrades listed in
+.IR base\-updates.tsv ),
+apps, files, shared folder, restricted learner, permissions, quota,
+Timekpr\-nExT and verification. It also retains the deployed ISO, payload,
+tools and package baseline at
+.I /var/lib/edumintation/
+(root\-owned, mode \fBgo\-rwx\fR) for later cloning with
+.BR replicate\-usb (1).
+It is idempotent and re\-runnable against an existing
 .IR /target .
 On success Ubiquity reboots into the installed system
 .RB ( "ubiquity/reboot boolean true" ).
@@ -196,6 +203,16 @@ is missing.
 Expected contents of
 .BR MINT_DATA :
 .TP
+.I ISO/<name>.iso
+Plain copy of the written installer ISO (~3.1 GB, required: provisioning fails
+if
+.I ISO/
+or any
+.I *.iso
+in it is missing). Retained at
+.I /var/lib/edumintation/iso/
+on the installed system.
+.TP
 .I debs/
 Local APT repository containing
 .I .deb
@@ -220,10 +237,58 @@ Files copied to
 with read\-only permissions for the restricted learner (optional; an empty
 shared folder results if absent).
 .TP
+.I tools/
+\fBreplicate\-usb\.sh\fR and \fBwrite\-usb\.sh\fR copied from the writer,
+retained at
+.I /var/lib/edumintation/tools/
+so the installed machine can clone its setup.
+.TP
 .I extra\-packages\.txt
 Optional package names for drop\-in
 .I .deb
 files.
+.TP
+.I base\-updates\.tsv
+Optional sorted base package upgrade list (\fIname\fR<TAB>\fIversion\fR<TAB>\fIsha256\fR)
+written by
+.BR refresh\-payload (1) " \-\-update\-base" .
+Provisioning installs the listed names from the local repository with
+.B "apt\-get \-\-no\-remove"
+and verifies each is at the recorded version, aborting on any proposed removal.
+.SH RETAINED DEPLOYED ARTIFACT
+After the package and shared folder stages, provisioning copies the deployed
+artifact from
+.B MINT_DATA
+to
+.I /target/var/lib/edumintation/
+(about 4\.8 GB, owned \fBroot:root\fR, mode \fBgo\-rwx\fR):
+.I iso/
+(retained ISO copies),
+.I payload/
+(\fIdebs/\fR, \fIapps/\fR, \fIfiles/\fR, \fIshared/\fR,
+\fIextra\-packages\.txt\fR, \fIbase\-updates\.tsv\fR when present, and a
+generated \fIinventory\.txt\fR),
+.IR tools/ ,
+.I baseline\-packages\.tsv
+(exact post\-provision \fIPackage\fR<TAB>\fIVersion\fR list, \fI#\fR comments
+allowed), and
+.I fingerprint\.sha256
+(checksums of the ISO(s), \fIpayload/debs/Packages\.gz\fR,
+\fIpayload/extra\-packages\.txt\fR, \fIpayload/base\-updates\.tsv\fR when
+present, \fIpayload/inventory\.txt\fR, and \fIbaseline\-packages\.tsv\fR).
+Provisioning checks for ISO + payload + a 512 MiB margin of free space on
+.I /target
+before copying and fails with a clear disk\-space error if short.
+.PP
+On the installed machine,
+.B "sudo /var/lib/edumintation/tools/replicate\-usb.sh \-\-device /dev/sdX"
+verifies the fingerprint, uses
+.I baseline\-packages\.tsv
+as the deployed baseline, reports base\-package version drift, and writes a new
+stick with selected extra packages, cloned
+.IR /srv/shared ,
+and optional admin files. Everything runs offline; see
+.BR replicate\-usb (1).
 .PP
 Changes to these files can be applied to an existing stick with
 .BR sync\-to\-stick (1)
@@ -241,6 +306,10 @@ target. They describe the user\-facing scripts:
 .BR refresh\-payload (1)
 .I man/refresh\-payload.1
 \-\- build the offline payload.
+.TP
+.BR replicate\-usb (1)
+.I man/replicate\-usb.1
+\-\- clone an installed machine's deployed setup onto a blank USB stick.
 .TP
 .BR sync\-to\-stick (1)
 .I man/sync\-to\-stick.1
@@ -309,9 +378,15 @@ Mount point of the installed system during provisioning.
 Read\-only mount point for the
 .B MINT_DATA
 partition during provisioning.
+.TP
+.I /var/lib/edumintation/
+Retained deployed artifact on the installed system: \fIiso/\fR, \fIpayload/\fR,
+\fItools/\fR, \fIbaseline\-packages\.tsv\fR and \fIfingerprint\.sha256\fR
+(\fBroot:root\fR, \fBgo\-rwx\fR).
 .SH SEE ALSO
 .BR build\-iso (1),
 .BR refresh\-payload (1),
+.BR replicate\-usb (1),
 .BR sync\-to\-stick (1),
 .BR write\-usb (1),
 .BR test\-vm (1),

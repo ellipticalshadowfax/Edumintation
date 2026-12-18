@@ -11,6 +11,13 @@
 #     payload/apps/, with README files recording URL/version/sha256.
 #   - Unpacks the Verdad AppImage zip into payload/apps/verdad/.
 #   - Mirrors ~/.sword into payload/files/.sword/ when present.
+#   - Creates payload/shared/ and mirrors staging/shared/ into it when present
+#     (existing payload/shared/ contents are preserved when staging/shared is
+#     absent).
+#   - With --update-base, builds the build-time base-upgrade set: extracts the
+#     ISO's filesystem.manifest (minus filesystem.manifest-remove), resolves
+#     newer repo candidates in the throwaway APT state, downloads them (plus
+#     dependencies) into payload/debs/ and writes payload/base-updates.tsv.
 #
 # Safe to re-run; existing downloads are reused and Packages.gz is rebuilt.
 #
@@ -22,6 +29,13 @@
 #                   May be given more than once.
 #   --skip-apps     Skip FreeCAD/Calibre/Verdad downloads (APT repo only).
 #   --skip-files    Skip copying ~/.sword.
+#   --update-base   Download newer repo versions of the ISO base packages into
+#                   payload/debs/ and record them in payload/base-updates.tsv.
+#                   Needs xorriso and the ISO. Kernel/boot-chain packages
+#                   (linux-image*, linux-modules*, linux-headers*,
+#                   linux-generic*, linux-signed*, grub*, shim*) are excluded.
+#   --iso PATH      Installer ISO for --update-base
+#                   (default: <repo>/out/linuxmint-22.3-autoinstall.iso)
 #   -h, --help      Show this help.
 #
 # Environment overrides:
@@ -31,6 +45,7 @@
 #   APT_STATE=...    Throwaway APT state directory (default: $SCRATCH_DIR/mint-payload-apt)
 #   SWORD_SRC=...    SWORD data source directory (default: ~/.sword)
 #   VERDAD_ZIP=...   Verdad AppImage zip (default: <repo>/assets/verdad-linux-x86_64.zip)
+#   ISO=...          Installer ISO for --update-base (default: <repo>/out/linuxmint-22.3-autoinstall.iso)
 #
 set -euo pipefail
 
@@ -45,6 +60,8 @@ SCRATCH_DIR="${SCRATCH_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/mint-autoinstall}"
 APT_STATE="${APT_STATE:-$SCRATCH_DIR/mint-payload-apt}"
 SWORD_SRC="${SWORD_SRC:-$HOME/.sword}"
 VERDAD_ZIP="${VERDAD_ZIP:-$PROJECT_DIR/assets/verdad-linux-x86_64.zip}"
+ISO_FILE="${ISO:-$PROJECT_DIR/out/linuxmint-22.3-autoinstall.iso}"
+SHARED_DIR="$PAYLOAD_DIR/shared"
 WORK_DIR="$SCRATCH_DIR/refresh-work"
 
 FREECAD_API="https://api.github.com/repos/FreeCAD/FreeCAD/releases/latest"
@@ -57,11 +74,13 @@ EXTRA_DEBS=()
 EXTRA_PKGS=()
 SKIP_APPS=0
 SKIP_FILES=0
+UPDATE_BASE=0
 
 log()  { printf 'refresh-payload: %s\n' "$*"; }
 warn() { printf 'refresh-payload: WARNING: %s\n' "$*" >&2; }
 die()  { printf 'refresh-payload: ERROR: %s\n' "$*" >&2; exit 1; }
 die_usage() { printf 'refresh-payload: ERROR: %s\n' "$*" >&2; usage >&2; exit 2; }
+sha256_of() { sha256sum -- "$1" | awk '{print $1}'; }
 
 usage() {
   awk '
@@ -103,6 +122,25 @@ while (($#)); do
       SKIP_FILES=1
       shift
       ;;
+    --update-base)
+      UPDATE_BASE=1
+      shift
+      ;;
+    --iso)
+      if [[ $# -lt 2 ]] || [[ -z "$2" ]] || [[ "$2" == -* ]]; then
+        die_usage "--iso requires a path"
+      fi
+      ISO_FILE="$2"
+      shift 2
+      ;;
+    --iso=*)
+      iso_arg="${1#--iso=}"
+      if [[ -z "$iso_arg" ]] || [[ "$iso_arg" == -* ]]; then
+        die_usage "--iso requires a path"
+      fi
+      ISO_FILE="$iso_arg"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -133,8 +171,32 @@ if ((SKIP_FILES == 0)); then
   command -v rsync >/dev/null || die "rsync not found"
 fi
 [[ -f "$CONFIG_FILE" ]] || die "config file not found: $CONFIG_FILE"
+if ((UPDATE_BASE == 1)); then
+  command -v xorriso >/dev/null || die "--update-base requires xorriso"
+  command -v dpkg >/dev/null || die "--update-base requires dpkg"
+  [[ -f "$ISO_FILE" ]] || die "--update-base: ISO not found: $ISO_FILE (use --iso PATH or ISO=...)"
+fi
 
-mkdir -p "$DEBS_DIR" "$APPS_DIR" "$FILES_DIR" "$SCRATCH_DIR" "$WORK_DIR"
+mkdir -p "$DEBS_DIR" "$APPS_DIR" "$FILES_DIR" "$SHARED_DIR" "$SCRATCH_DIR" "$WORK_DIR"
+
+# ---------------------------------------------------------------------------
+# 0b. Preserve payload/shared: mirror staging/shared when it is a directory.
+# ---------------------------------------------------------------------------
+STAGING_SHARED="$PROJECT_DIR/staging/shared"
+if [[ -d "$STAGING_SHARED" ]]; then
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete "$STAGING_SHARED/" "$SHARED_DIR/" \
+      || die "rsync failed mirroring $STAGING_SHARED -> $SHARED_DIR"
+  else
+    rm -rf -- "$SHARED_DIR"
+    mkdir -p "$SHARED_DIR"
+    cp -a "$STAGING_SHARED/." "$SHARED_DIR/" \
+      || die "cp -a failed copying $STAGING_SHARED -> $SHARED_DIR"
+  fi
+  log "mirrored $STAGING_SHARED -> payload/shared ($(find "$SHARED_DIR" -type f | wc -l) files, $(du -sh "$SHARED_DIR" | awk '{print $1}'))"
+else
+  log "no staging/shared directory at $STAGING_SHARED; preserving payload/shared contents"
+fi
 
 # ---------------------------------------------------------------------------
 # 1. Add dropped .debs to the local repo and collect package requests.
@@ -253,43 +315,249 @@ apt-get install -y --download-only --no-install-recommends "${REQ_TARGETS[@]}" \
 # Copy downloaded debs into payload/debs (apt cache filenames use %3a for ':').
 # Ask apt for the exact install set against an empty cache dir so we only copy
 # packages belonging to this closure (not leftovers from other payload runs).
-EMPTY_ARCHIVES="$WORK_DIR/empty-archives"
-rm -rf -- "$EMPTY_ARCHIVES"
-mkdir -p "$EMPTY_ARCHIVES/partial"
-URIS_FILE="$WORK_DIR/uris.txt"
-PRINT_URIS_ERR="$WORK_DIR/print-uris.err"
-if ! apt-get install -y --no-install-recommends --print-uris \
-  -o "Dir::Cache::archives=$EMPTY_ARCHIVES" \
-  "${REQ_TARGETS[@]}" 2>"$PRINT_URIS_ERR" \
-  | awk 'substr($0,1,1) == "\x27" {print $2}' > "$URIS_FILE"; then
-  if [ -s "$PRINT_URIS_ERR" ]; then cat "$PRINT_URIS_ERR" >&2; fi
-  die "apt-get --print-uris failed while resolving closure for: ${REQ_TARGETS[*]}"
-fi
-(($(wc -l < "$URIS_FILE") > 0)) || die "apt-get --print-uris returned no package URIs"
-new_count=0
-missing_count=0
-while IFS= read -r fname; do
-  fname="$(basename -- "$fname")"
-  [[ -n "$fname" ]] || continue
-  cached="$APT_STATE/var/cache/apt/archives/$fname"
-  dest="$DEBS_DIR/$fname"
-  if [[ -f "$cached" ]]; then
-    if [[ -f "$dest" ]] && cmp -s -- "$cached" "$dest"; then
+copy_target_debs() {
+  local label="$1"
+  shift
+  local targets=("$@")
+  local empty_archives="$WORK_DIR/empty-archives"
+  local uris_file="$WORK_DIR/uris-$label.txt"
+  local print_uris_err="$WORK_DIR/print-uris-$label.err"
+  rm -rf -- "$empty_archives"
+  mkdir -p "$empty_archives/partial"
+  if ! apt-get install -y --no-install-recommends --print-uris \
+    -o "Dir::Cache::archives=$empty_archives" \
+    "${targets[@]}" 2>"$print_uris_err" \
+    | awk 'substr($0,1,1) == "\x27" {print $2}' > "$uris_file"; then
+    if [ -s "$print_uris_err" ]; then cat "$print_uris_err" >&2; fi
+    die "apt-get --print-uris failed while resolving $label: ${targets[*]}"
+  fi
+  (($(wc -l < "$uris_file") > 0)) || die "apt-get --print-uris returned no package URIs for $label"
+  COPY_NEW_COUNT=0
+  COPY_MISSING_COUNT=0
+  COPY_LIST_FILE="$WORK_DIR/debs-$label.txt"
+  : > "$COPY_LIST_FILE"
+  local fname cached dest
+  while IFS= read -r fname; do
+    fname="$(basename -- "$fname")"
+    [[ -n "$fname" ]] || continue
+    printf '%s\n' "$fname" >> "$COPY_LIST_FILE"
+    cached="$APT_STATE/var/cache/apt/archives/$fname"
+    dest="$DEBS_DIR/$fname"
+    if [[ -f "$cached" ]]; then
+      if [[ -f "$dest" ]] && cmp -s -- "$cached" "$dest"; then
+        continue
+      fi
+      cp -f -- "$cached" "$dest"
+      COPY_NEW_COUNT=$((COPY_NEW_COUNT + 1))
+    elif [[ -f "$dest" ]]; then
+      continue
+    else
+      warn "$label deb missing from cache and payload: $fname"
+      COPY_MISSING_COUNT=$((COPY_MISSING_COUNT + 1))
+    fi
+  done < "$uris_file"
+  if (( COPY_MISSING_COUNT > 0 )); then
+    die "$COPY_MISSING_COUNT $label deb(s) missing from cache and payload; payload/debs is incomplete"
+  fi
+  log "payload/debs: $(find "$DEBS_DIR" -maxdepth 1 -name '*.deb' | wc -l) debs ($COPY_NEW_COUNT updated this run)"
+}
+
+copy_target_debs closure "${REQ_TARGETS[@]}"
+
+# ---------------------------------------------------------------------------
+# 5b. Optional build-time base-upgrade set (--update-base).
+# ---------------------------------------------------------------------------
+update_base() {
+  local iso_file="$ISO_FILE"
+  local manifest="$WORK_DIR/filesystem.manifest"
+  local manifest_remove="$WORK_DIR/filesystem.manifest-remove"
+  local xorriso_err="$WORK_DIR/xorriso.err"
+  local all_tsv="$WORK_DIR/base-all.tsv"
+  local remove_txt="$WORK_DIR/base-remove.txt"
+  local packages_tsv="$WORK_DIR/base-packages.tsv"
+  local policy="$WORK_DIR/apt-policy.txt"
+  local policy_err="$WORK_DIR/apt-policy.err"
+  local cand_tsv="$WORK_DIR/base-candidates.tsv"
+  local compare_tsv="$WORK_DIR/base-compare.tsv"
+  local selected_names="$WORK_DIR/base-selected-names.txt"
+  local selected_versions="$WORK_DIR/base-selected-versions.tsv"
+  local deb_index="$WORK_DIR/deb-index.tsv"
+  local selected_files="$WORK_DIR/base-selected-files.tsv"
+  local tmp_tsv="$WORK_DIR/base-updates.tsv.tmp"
+  local tsv="$PAYLOAD_DIR/base-updates.tsv"
+
+  rm -f -- "$manifest" "$manifest_remove"
+  if ! xorriso -osirrox on -indev "$iso_file" \
+      -extract /casper/filesystem.manifest "$manifest" >/dev/null 2>"$xorriso_err"; then
+    [[ -s "$xorriso_err" ]] && cat "$xorriso_err" >&2
+    die "failed to extract /casper/filesystem.manifest from $iso_file"
+  fi
+  [[ -f "$manifest" ]] || die "xorriso did not extract /casper/filesystem.manifest from $iso_file"
+  if xorriso -osirrox on -indev "$iso_file" \
+      -extract /casper/filesystem.manifest-remove "$manifest_remove" >/dev/null 2>"$xorriso_err" \
+      && [[ -f "$manifest_remove" ]]; then
+    :
+  else
+    warn "no /casper/filesystem.manifest-remove in $iso_file; treating as empty"
+    : > "$manifest_remove"
+  fi
+
+  # Manifest lines are "<name>\t<version>"; strip :arch, comments and blanks.
+  awk '
+    {
+      sub(/\r$/, "")
+      sub(/^[[:space:]]+/, "")
+      if ($0 == "" || $0 ~ /^#/) next
+      n = split($0, f, /[[:space:]]+/)
+      if (n < 2) next
+      name = f[1]; ver = f[2]
+      sub(/:.*/, "", name)
+      if (name != "" && ver != "") print name "\t" ver
+    }
+  ' "$manifest" > "$all_tsv"
+  awk '
+    {
+      sub(/\r$/, "")
+      sub(/^[[:space:]]+/, "")
+      if ($0 == "" || $0 ~ /^#/) next
+      n = split($0, f, /[[:space:]]+/)
+      name = f[1]
+      sub(/:.*/, "", name)
+      if (name != "") print name
+    }
+  ' "$manifest_remove" > "$remove_txt"
+  local manifest_count
+  manifest_count="$(awk 'END {print NR}' "$all_tsv")"
+  ((manifest_count > 0)) || die "ISO manifest is empty: $manifest"
+
+  # Remove manifest-remove names and v1 boot-chain packages.
+  awk -F'\t' '
+    FILENAME == ARGV[1] { rm[$1] = 1; next }
+    !($1 in rm) && $1 !~ /^(linux-image|linux-modules|linux-headers|linux-generic|linux-signed|grub|shim)/ { print $1 "\t" $2 }
+  ' "$remove_txt" "$all_tsv" > "$packages_tsv"
+  local package_count
+  package_count="$(awk 'END {print NR}' "$packages_tsv")"
+  log "base update: $manifest_count manifest entries, $((manifest_count - package_count)) removed or boot-chain excluded, $package_count evaluated"
+
+  if (( package_count == 0 )); then
+    log "base update: no eligible base packages; writing empty $tsv"
+    : > "$tsv"
+    return 0
+  fi
+
+  local names=()
+  local name mver cver
+  while IFS=$'\t' read -r name mver; do
+    names+=("$name")
+  done < "$packages_tsv"
+
+  apt-cache policy "${names[@]}" > "$policy" 2>"$policy_err" || true
+  awk '
+    /^[^[:space:]]+:$/ {
+      pkg = substr($0, 1, length($0) - 1)
+      next
+    }
+    /^[[:space:]]+Candidate:/ {
+      v = $2
+      if (pkg != "" && v != "" && v != "(none)") print pkg "\t" v
+      pkg = ""
+    }
+  ' "$policy" > "$cand_tsv"
+
+  awk -F'\t' '
+    FILENAME == ARGV[1] { cand[$1] = $2; next }
+    {
+      if ($1 in cand) print $1 "\t" $2 "\t" cand[$1]
+      else print $1 "\t" $2 "\t"
+    }
+  ' "$cand_tsv" "$packages_tsv" > "$compare_tsv"
+
+  local specs=()
+  local checked=0 newer=0 missing=0
+  : > "$selected_names"
+  : > "$selected_versions"
+  while IFS=$'\t' read -r name mver cver; do
+    checked=$((checked + 1))
+    if [[ -z "$cver" ]]; then
+      warn "base package not found in APT cache, skipping: $name (manifest $mver)"
+      missing=$((missing + 1))
       continue
     fi
-    cp -f -- "$cached" "$dest"
-    new_count=$((new_count + 1))
-  elif [[ -f "$dest" ]]; then
-    continue
-  else
-    warn "closure deb missing from cache and payload: $fname"
-    missing_count=$((missing_count + 1))
+    if dpkg --compare-versions "$cver" gt "$mver" 2>/dev/null; then
+      printf '%s\n' "$name" >> "$selected_names"
+      printf '%s\t%s\n' "$name" "$cver" >> "$selected_versions"
+      specs+=("${name}=${cver}")
+      newer=$((newer + 1))
+    fi
+  done < "$compare_tsv"
+  log "base update: checked $checked, $newer newer than manifest, $missing not found in APT cache"
+  if (( newer == 0 )); then
+    log "base update: no newer base packages; writing empty $tsv"
+    : > "$tsv"
+    return 0
   fi
-done < "$URIS_FILE"
-if (( missing_count > 0 )); then
-  die "$missing_count closure deb(s) missing from cache and payload; payload/debs is incomplete"
+
+  log "base update: downloading $newer package(s) plus dependencies"
+  apt-get install -y --download-only --no-install-recommends "${specs[@]}" \
+    || die "apt-get --download-only failed for base-upgrade set; APT_CONFIG=$APT_CONFIG"
+  copy_target_debs base-updates "${specs[@]}"
+
+  # Index all debs currently in payload/debs (package, version, file, size).
+  : > "$deb_index"
+  local d pkg ver size
+  for d in "$DEBS_DIR"/*.deb; do
+    [[ -f "$d" ]] || continue
+    pkg="$(dpkg-deb -f "$d" Package 2>/dev/null || true)"
+    ver="$(dpkg-deb -f "$d" Version 2>/dev/null || true)"
+    [[ -n "$pkg" && -n "$ver" ]] || continue
+    printf '%s\t%s\t%s\t%s\n' "$pkg" "$ver" "$(basename -- "$d")" "$(stat -c %s -- "$d")" >> "$deb_index"
+  done
+
+  # Match the exact selected package/version pairs to their .deb files.
+  awk -F'\t' '
+    FILENAME == ARGV[1] { sel[$1 "\t" $2] = 1; next }
+    (($1 "\t" $2) in sel) { print $1 "\t" $2 "\t" $3 }
+  ' "$selected_versions" "$deb_index" \
+    | LC_ALL=C sort -t $'\t' -k1,1 \
+    | awk -F'\t' '!seen[$1]++' > "$selected_files"
+
+  : > "$tmp_tsv"
+  local total_size=0 base_count=0 fname deb_path sha
+  while IFS=$'\t' read -r pkg ver fname; do
+    [[ -n "$pkg" ]] || continue
+    deb_path="$DEBS_DIR/$fname"
+    [[ -f "$deb_path" ]] || die "base-update deb missing: $deb_path"
+    sha="$(sha256_of "$deb_path")"
+    printf '%s\t%s\t%s\n' "$pkg" "$ver" "$sha" >> "$tmp_tsv"
+    total_size=$((total_size + $(stat -c %s -- "$deb_path")))
+    base_count=$((base_count + 1))
+  done < "$selected_files"
+  if (( base_count != newer )); then
+    die "base-updates.tsv has $base_count entries but $newer base packages were selected (missing .deb?)"
+  fi
+  LC_ALL=C sort -t $'\t' -k1,1 "$tmp_tsv" > "$tsv"
+
+  # Drop superseded copies of the same package (different Version only).
+  local removed=0 olds old
+  while IFS=$'\t' read -r pkg ver sha; do
+    [[ -n "$pkg" ]] || continue
+    olds="$(awk -F'\t' -v p="$pkg" -v v="$ver" '$1 == p && $2 != v { print $3 }' "$deb_index")"
+    while IFS= read -r old; do
+      [[ -n "$old" ]] || continue
+      if [[ -f "$DEBS_DIR/$old" ]]; then
+        rm -f -- "$DEBS_DIR/$old"
+        removed=$((removed + 1))
+        log "base update: removed superseded deb $old (kept $pkg $ver)"
+      fi
+    done <<< "$olds"
+  done < "$tsv"
+
+  log "base update: wrote $tsv ($base_count packages, $total_size bytes / $((total_size / 1024 / 1024)) MiB, $removed superseded deb(s) removed)"
+}
+
+if ((UPDATE_BASE == 1)); then
+  update_base
 fi
-log "payload/debs: $(find "$DEBS_DIR" -maxdepth 1 -name '*.deb' | wc -l) debs ($new_count updated this run)"
 
 # Rebuild repo index with all debs now present.
 rebuild_index
@@ -298,7 +566,6 @@ log "wrote $DEBS_DIR/Packages.gz ($(gzip -dc "$DEBS_DIR/Packages.gz" | grep -c '
 # ---------------------------------------------------------------------------
 # 6. Helper: download a URL to a path only if needed; update README.
 # ---------------------------------------------------------------------------
-sha256_of() { sha256sum -- "$1" | awk '{print $1}'; }
 
 download_file() {
   local url="$1" dest="$2" name="$3"
@@ -585,3 +852,7 @@ log "done. payload: $PAYLOAD_DIR"
 log "  debs:  $(find "$DEBS_DIR" -maxdepth 1 -name '*.deb' | wc -l) files, $(du -sh "$DEBS_DIR" | awk '{print $1}')"
 log "  apps:  $(du -sh "$APPS_DIR" | awk '{print $1}')"
 log "  files: $(du -sh "$FILES_DIR" | awk '{print $1}')"
+log "  shared: $(du -sh "$SHARED_DIR" | awk '{print $1}')"
+if ((UPDATE_BASE == 1)) && [[ -f "$PAYLOAD_DIR/base-updates.tsv" ]]; then
+  log "  base-updates.tsv: $(awk 'END {print NR}' "$PAYLOAD_DIR/base-updates.tsv") packages"
+fi

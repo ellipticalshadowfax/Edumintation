@@ -410,3 +410,22 @@ layout, xorriso invocation details for reading the manifest and
 the drift report, exact `--update-base` package-selection/exclusion mechanics,
 and how much of the dumper's TUI styling to borrow (plain prompts must still
 work when whiptail/dialog is missing).
+
+### 12. As built (2026-12-17 implementation notes)
+
+- `provision.sh` also writes `/var/lib/edumintation/baseline-packages.tsv`:
+  the exact installed `Package<TAB>Version` state of the target after all
+  package installs, base updates and app stages (`#` comments allowed). The
+  replicator prefers this exact baseline when present; otherwise it falls back
+  to the section 1 derivation (ISO manifest minus `manifest-remove` plus the
+  payload `Packages.gz` closure, with `base-updates.tsv` version overrides).
+  `baseline-packages.tsv` is listed in `fingerprint.sha256`.
+- `write-usb.sh` copies `ISO/<name>.iso` and `tools/{write-usb.sh,replicate-usb.sh}`
+  from its own `$SCRIPT_DIR` into `MINT_DATA`; `test-vm.sh` mirrors that in the
+  QEMU `MINT_DATA` image so provisioning tests the retention path.
+- Retained `tools/*.sh` are made executable after copy because FAT32 carries no
+  POSIX execute bit.
+- `refresh-payload.sh --update-base` takes an `--iso PATH` (env `ISO`) for the
+  ISO manifest, writes `payload/base-updates.tsv` (`name<TAB>version<TAB>sha256`),
+  drops superseded same-package debs, and excludes the kernel/boot-chain
+  patterns listed in section 10.

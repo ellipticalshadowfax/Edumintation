@@ -26,7 +26,24 @@ on that partition;
 .IP "4." 4
 mount it and copy
 .I payload/
-.RB ( debs/ ", " apps/ ", " files/ ).
+.RB ( debs/ ", " apps/ ", " files/ ", " shared/ " and optional "
+.IR extra\-packages.txt / base\-updates.tsv ),
+copy the ISO to
+.IR ISO/ <name> .iso,
+and copy
+.B write\-usb.sh
+and
+.B replicate\-usb.sh
+from the script's own directory into
+.IR tools/ ;
+.IP "5." 4
+verify the ISO copy size and unmount.
+.PP
+The target must hold the ISO partitions plus the payload, the ISO file copy
+(~3.1 GB) in
+.BR MINT_DATA ,
+and a 128 MiB margin; a 16 GB stick is the practical floor. The script
+refuses a smaller device before any write.
 .PP
 Both
 .B \-\-device
@@ -68,7 +85,10 @@ in the repository root).
 Create and format
 .B MINT_DATA
 but skip copying
-.IR payload/ .
+.IR payload/ ,
+.IR ISO/ ,
+and
+.IR tools/ .
 .TP
 .BR \-h ", " \-\-help
 Show help and do nothing.
@@ -131,7 +151,11 @@ Default remastered ISO.
 .I payload/
 Default payload copied to
 .IR MINT_DATA :
-.IR debs/ ", " apps/ ", " files/ .
+.IR debs/ ", " apps/ ", " files/ ", " shared/ ,
+and optional
+.I extra\-packages.txt
+or
+.IR base\-updates.tsv .
 .TP
 .I /dev/sdX1
 ISO9660 remastered ISO partition (from the ISO).
@@ -143,17 +167,23 @@ VFAT EFI System Partition, about 5 MiB (from the ISO).
 FAT32
 .B MINT_DATA
 partition in the first free slot (usually 3), holding
-.IR debs/ ", " apps/ ", " files/ ", " shared/
+.IR debs/ ", " apps/ ", " files/ ", " shared/ , "
+.I tools/
+(\fBwrite\-usb.sh\fR, \fBreplicate\-usb.sh\fR),
+.IR ISO/ <name> .iso,
 and optional
-.IR extra\-packages.txt .
+.IR extra\-packages.txt
+or
+.IR base\-updates.tsv .
 .SH EXIT STATUS
 .TP
 .B 0
 Stick written successfully, or help shown (or usage printed with no arguments).
 .TP
 .B 1
-Error: not root, missing required tool, device rejected by a safety check, ISO
-or payload invalid, or a write/format/copy step failed.
+Error: not root, missing required tool, device rejected by a safety check,
+device too small for ISO + payload + ISO copy + margin, ISO or payload
+invalid, or a write/format/copy step failed.
 .TP
 .B 2
 Refused because
@@ -194,6 +224,7 @@ scripts/write-usb.sh --help
 .SH SEE ALSO
 .BR build\-iso (1),
 .BR refresh\-payload (1),
+.BR replicate\-usb (1),
 .BR sync\-to\-stick (1),
 .BR test\-vm (1),
 .BR mint\-autoinstall (7),

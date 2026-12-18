@@ -2,7 +2,8 @@
 # QEMU/KVM test harness for the Linux Mint 22.3 remastered ISO.
 #
 # Creates qcow2 target disk(s), a FAT32 MINT_DATA image populated from
-# payload/ (or dummy dirs if payload is not ready), boots the ISO with
+# payload/ plus the ISO file in ISO/ (or dummy dirs if payload is not ready),
+# boots the ISO with
 # -nic none in BIOS or UEFI mode, and provides monitor helpers:
 #   start | stop | status | screenshot [file] | key <combo>... | type <text>
 #   hmp <cmd> | qmp <json> | check-installed <qcow2> | boot-installed | clean
@@ -75,7 +76,8 @@ Options:
   --target-size SIZE    Virtual size per target disk (default: $TARGET_SIZE)
   --mem MB              RAM in MiB (default: $MEM)
   --smp N               vCPUs (default: $SMP)
-  --data-size SIZE      MINT_DATA image size (default: $DATA_SIZE)
+  --data-size SIZE      MINT_DATA image size (default: $DATA_SIZE; auto-enlarged
+                        to fit payload + ISO copy in ISO/ + margin)
   --fresh               Recreate target disks and MINT_DATA image on start
                         (prints what will be deleted; prompts unless --yes)
   --hold-ms N           Key hold time for sendkey (default: $HOLD_MS)
@@ -390,6 +392,8 @@ build_data_image() {
     local img="$WORK/mint_data.img"
     local size="$DATA_SIZE"
     local payload_size_kb=0
+    local iso_size_kb=0
+    local iso_present=0
     local size_kb
 
     require_tools mkfs.vfat mcopy mmd mdir
@@ -399,11 +403,19 @@ build_data_image() {
     if [ -d "$PAYLOAD" ]; then
         payload_size_kb="$(du -sk "$PAYLOAD" | awk '{print $1}')" \
             || die "du failed sizing payload directory: $PAYLOAD"
-        local needed_kb=$(( payload_size_kb * 3 / 2 + 128 * 1024 ))
+    fi
+    if [ -f "$ISO" ]; then
+        iso_present=1
+        iso_size_kb="$(du -sk "$ISO" | awk '{print $1}')" \
+            || die "du failed sizing ISO: $ISO"
+    fi
+
+    if [ "$payload_size_kb" -gt 0 ] || [ "$iso_present" -eq 1 ]; then
+        local needed_kb=$(( (payload_size_kb + iso_size_kb) * 3 / 2 + 128 * 1024 ))
         if [ "$needed_kb" -gt "$size_kb" ]; then
             local new_mb=$(( (needed_kb + 1023) / 1024 ))
             size="${new_mb}M"
-            info "Payload is ${payload_size_kb} KiB; enlarging MINT_DATA to $size"
+            info "Payload (${payload_size_kb} KiB) + ISO (${iso_size_kb} KiB); enlarging MINT_DATA to $size"
         fi
     fi
 
@@ -438,8 +450,33 @@ build_data_image() {
 
     # Ensure the expected top-level directories exist.
     local d
-    for d in debs apps files; do
+    for d in debs apps files shared ISO tools; do
         mmd -i "$img" "::/$d" 2>/dev/null || true
+    done
+
+    # Copy the ISO file into MINT_DATA/ISO/ so provisioning exercises the
+    # retention path; skip gracefully only if the ISO file is absent.
+    if [ "$iso_present" -eq 1 ]; then
+        local iso_base
+        iso_base="$(basename -- "$ISO")"
+        mmd -i "$img" "::/ISO" 2>/dev/null || true
+        info "Copying ISO $ISO into MINT_DATA ::/ISO/$iso_base"
+        mcopy -i "$img" "$ISO" "::/ISO/$iso_base" \
+            || die "mcopy failed copying ISO $ISO into MINT_DATA image $img (check image size: --data-size $DATA_SIZE)"
+    else
+        info "ISO not found: $ISO; skipping ISO/ copy into MINT_DATA"
+    fi
+
+    # Populate MINT_DATA/tools/ the way write-usb.sh does, so the QEMU install
+    # exercises the replicator retention/carry path end to end.
+    local tool
+    for tool in write-usb.sh replicate-usb.sh; do
+        if [ -f "$SCRIPT_DIR/$tool" ]; then
+            mcopy -i "$img" "$SCRIPT_DIR/$tool" "::/tools/$tool" \
+                || die "mcopy failed copying $SCRIPT_DIR/$tool into MINT_DATA image $img ::/tools/$tool"
+        else
+            info "WARNING: $SCRIPT_DIR/$tool not found; MINT_DATA/tools/ will lack $tool"
+        fi
     done
     sync
     info "MINT_DATA image ready: $img ($size)"

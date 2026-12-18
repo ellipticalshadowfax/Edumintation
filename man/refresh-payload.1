@@ -34,7 +34,30 @@ mirrors
 .I ~/.sword
 into
 .I payload/files/.sword/
-when present.
+when present;
+.IP \(bu 2
+creates
+.I payload/shared/
+and mirrors
+.I staging/shared/
+into it when present (existing
+.I payload/shared/
+contents are preserved when
+.I staging/shared/
+is absent);
+.IP \(bu 2
+with
+.BR \-\-update\-base ,
+extracts the ISO's
+.I /casper/filesystem.manifest
+(minus
+.IR filesystem.manifest\-remove ),
+resolves newer repository candidates in the throwaway APT state, downloads them
+plus dependencies into
+.IR payload/debs/ ,
+drops superseded copies, and writes
+.I payload/base\-updates.tsv
+as sorted \fIname\fR<TAB>\fIversion\fR<TAB>\fIsha256\fR lines.
 .PP
 It is safe to re\-run: existing downloads are reused and
 .I Packages.gz
@@ -65,6 +88,25 @@ Skip FreeCAD, Calibre and Verdad downloads (APT repository only).
 Skip copying
 .IR ~/.sword .
 .TP
+.B \-\-update\-base
+Download newer repository versions of the ISO's base packages into
+.IR payload/debs/
+and record them in
+.IR payload/base\-updates.tsv .
+Needs
+.B xorriso
+and the ISO. Kernel/boot\-chain packages (\fIlinux\-image*\fR,
+\fIlinux\-modules*\fR, \fIlinux\-headers*\fR, \fIlinux\-generic*\fR,
+\fIlinux\-signed*\fR, \fIgrub*\fR, \fIshim*\fR) are excluded in v1;
+\fIlinux\-firmware\fR is included.
+.TP
+.BI \-\-iso " PATH"
+Installer ISO used by
+.B \-\-update\-base
+(default:
+.IR out/linuxmint\-22.3\-autoinstall\.iso
+in the repository root).
+.TP
 .BR \-h ", " \-\-help
 Show help and exit.
 .PP
@@ -90,6 +132,13 @@ SWORD data source directory mirrored into
 .TP
 .BR VERDAD_ZIP " (default: " "<repo>/assets/verdad\-linux\-x86_64\.zip" ")"
 Verdad AppImage zip input.
+.TP
+.BR ISO " (default: " "<repo>/out/linuxmint\-22.3\-autoinstall\.iso" ")"
+Installer ISO used by
+.B \-\-update\-base
+when
+.B \-\-iso
+is not given.
 .SH FILES
 .TP
 .I config/packages.list
@@ -110,6 +159,18 @@ User files to copy into the admin home, including mirrored
 .I .sword/
 .
 .TP
+.I payload/shared/
+Shared files copied to
+.I /srv/shared
+at install; mirrored from
+.I staging/shared/
+when present.
+.TP
+.I payload/base\-updates.tsv
+Optional sorted base package upgrade list (\fIname\fR<TAB>\fIversion\fR<TAB>\fIsha256\fR)
+written by
+.BR \-\-update\-base .
+.TP
 .I assets/verdad\-linux\-x86_64\.zip
 Default Verdad AppImage zip (gitignored; required unless overridden or
 .B \-\-skip\-apps
@@ -122,7 +183,11 @@ Payload refreshed (or help shown).
 .B 1
 Error: missing required tool or configuration, invalid
 .BR \-\-deb ,
-download or dependency closure failure, or missing Verdad zip.
+download or dependency closure failure, missing Verdad zip, or
+.B \-\-update\-base
+failure (missing
+.B xorriso
+or ISO, or apt download/closure failure).
 .TP
 .B 2
 Invalid command\-line usage.
@@ -156,6 +221,13 @@ scripts/refresh-payload.sh --skip-apps --skip-files extra-pkg
 scripts/refresh-payload.sh --deb /path/to/local.deb
 .fi
 .PP
+Include newer repository versions of the ISO's base packages (after building
+the ISO):
+.PP
+.nf
+scripts/refresh-payload.sh --update-base --iso out/linuxmint-22.3-autoinstall.iso
+.fi
+.PP
 Show help:
 .PP
 .nf
@@ -164,6 +236,7 @@ scripts/refresh-payload.sh --help
 .SH SEE ALSO
 .BR build\-iso (1),
 .BR write\-usb (1),
+.BR replicate\-usb (1),
 .BR sync\-to\-stick (1),
 .BR mint\-autoinstall (7),
 .I README.md
