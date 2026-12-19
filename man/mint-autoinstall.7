@@ -32,9 +32,19 @@ run from the seed's
 .B partman/early_command
 in the live session).
 It lists internal disks (excluding the live boot device and USB/removable
-media), requires selecting one disk and confirming erase, warns non\-blocking
-if an Ethernet/Wi\-Fi device has no kernel driver, and collects the hostname,
-admin account and restricted learner credentials. It writes the answers via
+media) with device, size, bus, model, serial/WWN and empty-vs-dirty state;
+refuses disks smaller than 8 GiB and warns (with confirmation) for 8-16 GiB
+(16 GB+ recommended); requires selecting one disk and confirming erase;
+warns non\-blocking if an Ethernet/Wi\-Fi device has no kernel driver; and
+collects machine details in two zenity forms (admin account first, then the
+restricted learner account). Validation preserves non\-secret fields and
+clears only failed password fields; a final review screen shows the target
+disk model/size/serial, hostname, full name and both usernames with
+.B Start install
+/
+.BR "Go back" .
+A zenity cancel is distinguished from a zenity failure (failures are retried
+and abort safely before any disk is touched). It writes the answers via
 debconf, including
 .BR partman\-auto/disk
 and
@@ -62,19 +72,51 @@ It runs in the live environment as root and works only from the
 partition on the stick: local APT repository and packages (including any
 build\-time base upgrades listed in
 .IR base\-updates.tsv ),
-apps, files, shared folder, restricted learner, permissions, quota,
-Timekpr\-nExT and verification. It also retains the deployed ISO, payload,
-tools and package baseline at
+apps, files, shared folder, restricted learner (GECOS/display name
+.BR "Restricted Learner" ),
+permissions, quota, Timekpr\-nExT, first\-boot guides/reports, and
+verification. A zenity progress dialog shows phases with a
+.B "Keep the USB stick inserted"
+notice (phase changes are also logged if zenity/display is unavailable). It
+retains the deployed ISO, payload, tools (including
+.I edumintation\.sh
+when present) and package baseline at
 .I /var/lib/edumintation/
 (root\-owned, mode \fBgo\-rwx\fR) for later cloning with
 .BR replicate\-usb (1).
 It is idempotent and re\-runnable against an existing
 .IR /target .
-On success Ubiquity reboots into the installed system
-.RB ( "ubiquity/reboot boolean true" ).
-On failure it shows a zenity error and does not return to Ubiquity, so the
-machine cannot reboot until provisioning succeeds or the operator stops in the
-live session.
+.PP
+The seed forces
+.B ubiquity/reboot
+false (\fBubiquity ubiquity/reboot boolean false\fR) and provisioning refuses
+to return to an automatic Ubiquity reboot. On success it shows a completion
+dialog telling the operator to
+.B "Remove the USB stick, then reboot"
+(Reboot now / Stay live) and reboots explicitly only after confirmation. On
+failure it shows a single
+.B Provisioning Failed
+dialog with
+.BR Retry ,
+.B Show log
+and
+.B Stop
+choices and plain\-language guidance (whiptail/console fallbacks), leaving the
+live session up; failure and stop paths never reboot.
+.PP
+First\-boot files created and verified by provisioning (admin account unless
+noted):
+.I ~/README\-first\-boot\.txt ,
+.I ~/Desktop/First Steps\.desktop
+(launcher running
+.IR /usr/local/bin/mint\-first\-steps ),
+.IR ~/edumintation\-setup\-report\.txt ,
+.I ~/first\-boot\-warnings\.txt
+(1000:1000, 0644),
+the restricted learner's
+.IR ~/README\-welcome\.txt ,
+and a comment\-only LightDM greeter hint at
+.IR /etc/lightdm/lightdm\.conf\.d/90\-edumintation\-greeter\-hint\.conf .
 .PP
 After provisioning succeeds and the machine reboots, the provisioning log is
 at
@@ -122,9 +164,14 @@ or
 .SH RECOVERING FROM A FAILED PROVISIONING OFFLINE
 When provisioning fails, a
 .B Provisioning Failed
-zenity dialog shows the error and the log path, followed by a question with
-two buttons: \fBRetry provisioning\fR and \fBStop here (stay live)\fR. To
-recover without network access:
+zenity dialog shows the problem and plain\-language guidance, followed by a
+single choice of
+.BR Retry ,
+.B Show log
+or
+.B Stop
+(whiptail menu or plain console fallback if zenity is unavailable). To recover
+without network access:
 .IP "1." 4
 Leave the dialog open and switch to a console with
 .BR Ctrl+Alt+F2 .
@@ -147,7 +194,8 @@ is mounted.
 .IP "3." 4
 Fix the cause. Typical causes are a missing or mislabelled
 .B MINT_DATA
-partition, a missing \fIdebs/Packages.gz\fR, or a missing required app payload. The
+partition, a missing \fIdebs/Packages.gz\fR, or a missing required app payload.
+The
 .I mounts
 and files under
 .I /target
@@ -162,14 +210,16 @@ Re\-run provisioning from the console:
 .RE
 .PP
 or switch back to the dialog and choose
-.BR "Retry provisioning" .
+.BR Retry .
 Provisioning is idempotent and re\-runs against the existing
 .IR /target ;
-it re\-copies the payload, re\-applies accounts, permissions, quota and
+it re\-copies the payload (retries preserve an existing
+.I ~/.sword
+symlink), re\-applies accounts, permissions, quota and
 launchers, and re\-verifies the result. It needs no network.
 .IP "5." 4
 If you choose
-.BR "Stop here (stay live)" ,
+.BR Stop ,
 the system stays in the live session and will not reboot. The installer also
 forces
 .B ubiquity/reboot
@@ -178,7 +228,8 @@ provisioned machine. You can still inspect the logs and re\-run
 .I /cdrom/preseed/provision.sh
 from a console later.
 .PP
-Once provisioning succeeds, reboot the machine to boot the installed system.
+Once provisioning succeeds, a completion dialog tells you to remove the USB
+stick and confirm; only then does provisioning reboot explicitly.
 .SH MINT_DATA REQUIREMENT
 Offline provisioning depends on an additional partition on the same USB stick:
 a FAT32 filesystem labelled
@@ -238,10 +289,10 @@ with read\-only permissions for the restricted learner (optional; an empty
 shared folder results if absent).
 .TP
 .I tools/
-\fBreplicate\-usb\.sh\fR and \fBwrite\-usb\.sh\fR copied from the writer,
-retained at
+\fBreplicate\-usb\.sh\fR, \fBwrite\-usb\.sh\fR and \fBedumintation\.sh\fR
+(copied when present) from the writer, retained at
 .I /var/lib/edumintation/tools/
-so the installed machine can clone its setup.
+so the installed machine can clone its setup and run the TUI/doctor.
 .TP
 .I extra\-packages\.txt
 Optional package names for drop\-in
@@ -269,6 +320,9 @@ to
 \fIextra\-packages\.txt\fR, \fIbase\-updates\.tsv\fR when present, and a
 generated \fIinventory\.txt\fR),
 .IR tools/ ,
+which includes the replicator, writer and
+.I edumintation\.sh
+when present,
 .I baseline\-packages\.tsv
 (exact post\-provision \fIPackage\fR<TAB>\fIVersion\fR list, \fI#\fR comments
 allowed), and
@@ -298,6 +352,10 @@ The manual pages are kept in
 .I man/
 in the repository only; they are not baked into the ISO or installed on the
 target. They describe the user\-facing scripts:
+.TP
+.BR edumintation (1)
+.I man/edumintation.1
+\-\- interactive TUI/CLI entry point, status dashboard and doctor.
 .TP
 .BR build\-iso (1)
 .I man/build\-iso.1
@@ -379,11 +437,29 @@ Read\-only mount point for the
 .B MINT_DATA
 partition during provisioning.
 .TP
+.I /home/<admin>/README-first-boot.txt
+Admin first-boot checklist (also opened by Desktop/First Steps.desktop via
+/usr/local/bin/mint-first-steps).
+.TP
+.I /home/<admin>/edumintation-setup-report.txt
+Setup report listing PASS lines and warnings (1000:1000, 0644).
+.TP
+.I /home/<admin>/first-boot-warnings.txt
+First-boot warnings summary (1000:1000, 0644).
+.TP
+.I /home/<learner>/README-welcome.txt
+Restricted learner welcome note.
+.TP
+.I /etc/lightdm/lightdm.conf.d/90-edumintation-greeter-hint.conf
+Comment-only LightDM greeter hint; changes no login behavior.
+.TP
 .I /var/lib/edumintation/
 Retained deployed artifact on the installed system: \fIiso/\fR, \fIpayload/\fR,
-\fItools/\fR, \fIbaseline\-packages\.tsv\fR and \fIfingerprint\.sha256\fR
+\fItools/\fR (including \fBedumintation\.sh\fR when present),
+\fIbaseline\-packages\.tsv\fR and \fIfingerprint\.sha256\fR
 (\fBroot:root\fR, \fBgo\-rwx\fR).
 .SH SEE ALSO
+.BR edumintation (1),
 .BR build\-iso (1),
 .BR refresh\-payload (1),
 .BR replicate\-usb (1),

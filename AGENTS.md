@@ -55,6 +55,20 @@ auto-installed: provisioning only installs apps that have an explicit
 
 - Offline only at install time — everything the target needs must be in
   `payload/`; no PPAs at install. Local repo is `[trusted=yes]`.
+- SWORD modules are shared: `.sword` from `files/`/`shared/` ends up at
+  `/srv/shared/.sword`, symlinked from both users' `~/.sword`; both
+  `copy_user_files()` and `setup_shared_dir()` must keep working without root
+  existence assumptions (provision handles absent `.sword`).
+- CoMaps maps must preserve version directories (`261213/*.mwm`) plus
+  `countries.txt`, stored once under `/srv/shared/.comaps` and symlinked from
+  each account's real `~/.local/share/CoMaps` (never copied per-user); the app
+  payload (`apps/comaps/CoMaps`) is optional when a `comaps` .deb supplies
+  `/usr/bin/CoMaps`. Verdad's study pads/tags/plans/index stay per-user in
+  `~/.config/verdad`; only `~/.sword` modules are shared read-only.
+- `refresh-payload.sh --payload DIR` only trusts dedicated directories: `/`, `$HOME`, repo-containing dirs and non-empty dirs without `.edumintation-payload` are refused (the checkout's `payload/` is whitelisted; new/empty dirs get the marker).
+- TUI interactive Clone runs `run_tty` (direct terminal), not `run_logged`, so `replicate-usb.sh` sees a TTY for its chooser; its log holds only command/exit.
+- `test-vm.sh` refuses start/--fresh if `df` on the work-dir parent lacks data image + `TARGET_RESERVE_GIB` (default 20) GiB per new target + 128 MiB; pid checks require qemu comm/exe and work path; dead `mint-vm-current` marker selects its work dir and `clean` clears it.
+- `write-usb.sh` and `replicate-usb.sh` refuse layered block devices/holders (LVM/dm-crypt/MD RAID/multipath), even unmounted; repacked debs are validated against file list, md5sums and conffile hashes.
 - Do not purge/skip payload downloads unless told; `payload/` is ~1.7 GB and
   the ISO ~3.1 GB.
 - Check the package closure: a PPA package can pull upgrades/removals — run

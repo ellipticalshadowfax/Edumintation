@@ -3,17 +3,25 @@
 # in the first free partition slot (usually 3).
 #
 # MINT_DATA carries the payload (debs/, apps/, files/, shared/), a plain copy
-# of the ISO in ISO/<name>.iso, and the replicator tools in tools/ (write-usb.sh
-# and replicate-usb.sh copied from this script's own directory).
+# of the ISO in ISO/<name>.iso, and the replicator tools in tools/
+# (write-usb.sh, replicate-usb.sh and edumintation.sh when present in scripts/).
 #
 # SIZE FLOOR: the target must hold the ISO partitions plus the payload, the ISO
 # file copy in MINT_DATA, and a 128 MiB margin. A 16 GB stick is the practical
 # minimum; the pre-flight check refuses smaller devices before any write.
 #
+# PREFLIGHT: before any write the script verifies the payload repo index
+# (debs/Packages.gz), required app payloads (verdad/freecad/prusaslicer
+# AppImages, calibre tarball), the ISO (/preseed/provision.sh and autoinstall
+# boot entry via xorriso), and warns if preseed files or config/packages.list
+# are newer than the ISO/payload index it is about to write.
+#
 # SAFETY: With no arguments (or --help) this script only prints usage and does
-# nothing. Writing requires BOTH an explicit whole-disk --device /dev/sdX and
-# --yes (or -y), must run as root, and refuses mounted disks or the host root
-# disk.
+# nothing. Writing requires an explicit whole-disk --device /dev/sdX, must run
+# as root, and refuses partitions, mounted disks, the host root disk, non-USB
+# or non-removable targets, read-only devices, swap devices and too-small
+# devices. On a TTY without --yes it shows the device model/serial/size and asks
+# for confirmation; when stdin is not a TTY, --yes is required.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,39 +32,102 @@ PAYLOAD="${PAYLOAD:-$PROJECT_DIR/payload}"
 DEVICE=""
 YES=0
 COPY_PAYLOAD=1
+COPIED_REPLICATE=0
+COPIED_EDUMINTATION=0
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") --device /dev/sdX --yes [options]
+Usage: $(basename "$0") --device /dev/sdX [--yes] [options]
 
 Write $ISO to a USB whole-disk device and create a MINT_DATA partition in the
 first free partition slot (usually 3):
-  1. dd the hybrid ISO to the device (partitions 1/2 come from the ISO)
-  2. append the MINT_DATA partition in the first free slot (usually 3) after
+  1. run preflight checks (payload repo index, required app payloads, ISO
+     /preseed/provision.sh + autoinstall boot entry, stale-artifact warnings)
+  2. dd the hybrid ISO to the device (partitions 1/2 come from the ISO)
+  3. append the MINT_DATA partition in the first free slot (usually 3) after
      the ISO, type 0x0c, 1 MiB aligned
-  3. mkfs.vfat -F32 -n MINT_DATA on that partition
-  4. mount it and copy payload/ (debs/, apps/, files/, shared/), copy the ISO
-     to ISO/<name>.iso, and copy the replicator tools to tools/
-  5. verify the ISO copy size and unmount
+  4. mkfs.vfat -F32 -n MINT_DATA on that partition
+  5. mount it, copy payload/ (debs/, apps/, files/, shared/), copy the ISO to
+     ISO/<name>.iso, and copy the tools to tools/ (write-usb.sh,
+     replicate-usb.sh, and edumintation.sh when present)
+  6. verify the copied ISO size, Packages.gz, required app dirs and tools,
+     then unmount
 
 The target must hold the ISO partitions plus payload/ + the ISO file copy
 (~3.1 GB) in MINT_DATA + a 128 MiB margin; 16 GB is the practical floor.
 
 Options:
   --device /dev/sdX   Whole-disk block device to overwrite (REQUIRED, DESTRUCTIVE)
-  --yes, -y           Confirm you really want to erase that device (REQUIRED)
+  --yes, -y           Confirm non-interactively (required when stdin is not a
+                      TTY; on a TTY without --yes the script prompts after
+                      showing device model/serial/size)
   --iso PATH          Remastered ISO (default: $ISO)
   --payload DIR       Payload directory to copy (default: $PAYLOAD)
-  --no-copy           Create/format MINT_DATA but skip copying payload/
+  --no-copy           Create/format MINT_DATA only and skip copying payload/,
+                      ISO/<name>.iso and tools/ (MINT_DATA stays empty)
   -h, --help          Show this help and do nothing
 
-Without both --device and --yes this script refuses to run.
+Environment overrides:
+  ISO=...             Remastered ISO (default: <repo>/out/linuxmint-22.3-autoinstall.iso)
+  PAYLOAD=...         Payload directory to copy (default: <repo>/payload)
+
+Without --device this script refuses to run. When stdin is not a TTY it also
+requires --yes; otherwise the device model/serial/size is shown and confirmed
+interactively before any write.
 EOF
 }
 
 die() { echo "write-usb: ERROR: $*" >&2; exit 1; }
 usage_die() { echo "write-usb: ERROR: $*" >&2; usage >&2; exit 2; }
 info() { echo "write-usb: $*"; }
+warn() { echo "write-usb: WARNING: $*" >&2; }
+
+# Print details and return 0 when the target disk (or any partition/holder of
+# it) has layered block devices or active holders: LVM, dm-crypt, MD RAID,
+# multipath, etc.  Returns 2 if lsblk failed.
+device_holder_conflicts() {
+    local device="$1" tree="" name type n h hb sl slave array_dir array
+    local -a queue=()
+    local -A seen=()
+    local idx=0 conflicts=""
+    if ! tree="$(lsblk -nrpo NAME,TYPE "$device" 2>/dev/null)"; then
+        return 2
+    fi
+    while read -r name type; do
+        [ -n "${name:-}" ] || continue
+        if [ -n "${type:-}" ] && [ "$type" != "disk" ] && [ "$type" != "part" ]; then
+            conflicts+="$name ($type)"$'\n'
+        fi
+        n="${name##*/}"
+        if [ -z "${seen[$n]:-}" ]; then
+            seen["$n"]=1
+            queue+=("$n")
+        fi
+    done <<< "$tree"
+    while [ "$idx" -lt "${#queue[@]}" ]; do
+        n="${queue[$idx]}"
+        idx=$((idx + 1))
+        for h in /sys/class/block/"$n"/holders/*; do
+            [ -e "$h" ] || continue
+            hb="${h##*/}"
+            conflicts+="/dev/$n is held by /dev/$hb"$'\n'
+            if [ -z "${seen[$hb]:-}" ]; then
+                seen["$hb"]=1
+                queue+=("$hb")
+            fi
+        done
+    done
+    for sl in /sys/class/block/*/slaves/*; do
+        [ -e "$sl" ] || continue
+        slave="${sl##*/}"
+        [ -n "${seen[$slave]:-}" ] || continue
+        array_dir="${sl%/slaves/*}"
+        array="${array_dir##*/}"
+        conflicts+="/dev/$array uses /dev/$slave as a member/slave"$'\n'
+    done
+    printf '%s' "$conflicts"
+    [ -n "$conflicts" ]
+}
 
 if [ "$#" -eq 0 ]; then
     usage
@@ -103,16 +174,102 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-# Refuse unless both required flags were supplied.
-if [ -z "$DEVICE" ] || [ "$YES" -ne 1 ]; then
-    if [ -z "$DEVICE" ]; then
-        echo "write-usb: ERROR: refusing to run without --device /dev/sdX (try --help)" >&2
-    fi
-    if [ "$YES" -ne 1 ]; then
-        echo "write-usb: ERROR: refusing to run without --yes (try --help)" >&2
-    fi
+# Refuse unless an explicit whole-disk device was supplied; when not on a TTY
+# require --yes (on a TTY, --yes is optional and confirmation is prompted later
+# after showing device model/serial/size).
+if [ -z "$DEVICE" ]; then
+    echo "write-usb: ERROR: refusing to run without --device /dev/sdX (try --help)" >&2
     exit 2
 fi
+if [ "$YES" -ne 1 ] && [ ! -t 0 ]; then
+    echo "write-usb: ERROR: stdin is not a TTY; refusing to run without --yes (try --help)" >&2
+    exit 2
+fi
+
+# ---------------------------------------------------------------------------
+# Helpers for preflight/post-write validation.
+# ---------------------------------------------------------------------------
+verify_payload_tree() {
+    local root="$1" context="$2"
+    [ -d "$root" ] || die "$context: payload directory not found: $root"
+    [ -d "$root/debs" ] || die "$context: missing $root/debs (run scripts/refresh-payload.sh)"
+    [ -f "$root/debs/Packages.gz" ] || die "$context: missing $root/debs/Packages.gz (run scripts/refresh-payload.sh or sync-to-stick.sh)"
+    gzip -t "$root/debs/Packages.gz" 2>/dev/null \
+        || die "$context: corrupt $root/debs/Packages.gz (gzip -t failed; re-run scripts/refresh-payload.sh or sync-to-stick.sh)"
+    local app
+    for app in verdad freecad prusaslicer; do
+        if [ ! -d "$root/apps/$app" ] \
+            || [ -z "$(find -L "$root/apps/$app" -maxdepth 2 -type f -iname '*.AppImage' -print -quit 2>/dev/null)" ]; then
+            die "$context: required app payload missing expected files: $root/apps/$app/*.AppImage (Verdad/FreeCAD/PrusaSlicer each need an AppImage; run scripts/refresh-payload.sh or stage it)"
+        fi
+    done
+    if [ ! -d "$root/apps/calibre" ] \
+        || [ -z "$(find -L "$root/apps/calibre" -maxdepth 2 -type f \( -iname '*.txz' -o -iname '*.tar.xz' -o -iname '*.tar.gz' -o -iname '*.tgz' -o -iname '*.tar.bz2' -o -iname '*.tar' \) -print -quit 2>/dev/null)" ]; then
+        die "$context: required app payload missing expected files: $root/apps/calibre tarball (*.txz, *.tar.xz, *.tar.gz, *.tgz, *.tar.bz2, *.tar; run scripts/refresh-payload.sh)"
+    fi
+}
+
+validate_iso() {
+    local iso_bytes="$1"
+    if command -v xorriso >/dev/null 2>&1; then
+        local work
+        work="$(mktemp -d "${TMPDIR:-/tmp}/mint-write-usb-iso.XXXXXX")" \
+            || die "could not create a temporary directory to validate ISO"
+        if ! xorriso -indev "$ISO" -osirrox on -extract /preseed/provision.sh "$work/provision.sh" \
+                >/dev/null 2>&1 || [ ! -s "$work/provision.sh" ]; then
+            rm -rf -- "$work"
+            die "ISO validation failed: /preseed/provision.sh is missing or empty in $ISO (is this the remastered ISO? rebuild with scripts/build-iso.sh)"
+        fi
+        xorriso -indev "$ISO" -osirrox on -extract /boot/grub/grub.cfg "$work/grub.cfg" \
+            >/dev/null 2>&1 || true
+        xorriso -indev "$ISO" -osirrox on -extract /isolinux/live.cfg "$work/live.cfg" \
+            >/dev/null 2>&1 || true
+        if ! grep -Eqs 'automatic-ubiquity|file=/cdrom/preseed/mint\.seed' "$work/grub.cfg" "$work/live.cfg"; then
+            rm -rf -- "$work"
+            die "ISO validation failed: no autoinstall boot entry (automatic-ubiquity / preseed/mint.seed) found in /boot/grub/grub.cfg or /isolinux/live.cfg of $ISO (rebuild with scripts/build-iso.sh)"
+        fi
+        rm -rf -- "$work"
+        info "ISO validation passed (xorriso: /preseed/provision.sh and autoinstall boot entry present)"
+    else
+        warn "xorriso not found; cannot inspect ISO for /preseed/provision.sh and an autoinstall boot entry (install: sudo apt-get install xorriso)"
+        if [ "$iso_bytes" -lt $(( 512 * 1024 * 1024 )) ]; then
+            die "ISO is only $iso_bytes bytes; without xorriso this is too small to be a remastered Mint ISO (expected ~3.1 GB). Install xorriso (sudo apt-get install xorriso) or pass the correct --iso PATH"
+        fi
+        warn "falling back to ISO size check only ($iso_bytes bytes >= 512 MiB); install xorriso for full validation"
+    fi
+}
+
+check_stale_artifacts() {
+    local -a stale=()
+    local f
+    while IFS= read -r f; do
+        [ -n "$f" ] && stale+=("preseed file newer than ISO: $f")
+    done < <(find "$PROJECT_DIR/preseed" -type f -newer "$ISO" -print 2>/dev/null | LC_ALL=C sort)
+    if [ "$COPY_PAYLOAD" -eq 1 ] \
+        && [ -f "$PROJECT_DIR/config/packages.list" ] \
+        && [ -f "$PAYLOAD/debs/Packages.gz" ] \
+        && [ "$PROJECT_DIR/config/packages.list" -nt "$PAYLOAD/debs/Packages.gz" ]; then
+        stale+=("config/packages.list is newer than $PAYLOAD/debs/Packages.gz (run scripts/refresh-payload.sh)")
+    fi
+    ((${#stale[@]} > 0)) || return 0
+    warn "STALE BUILD ARTIFACTS DETECTED:"
+    for f in "${stale[@]}"; do
+        warn "  - $f"
+    done
+    if [ "$YES" -eq 1 ]; then
+        warn "--yes supplied: proceeding despite stale build artifacts (rebuild the ISO/payload afterwards if needed)"
+    elif [ -t 0 ]; then
+        local reply=""
+        printf 'write-usb: WARNING: stale build artifacts (see above). Proceed anyway? [y/N] ' >&2
+        read -r reply || reply=""
+        case "$reply" in
+            y|Y|yes|YES) ;;
+            *) die "aborted because build artifacts are stale (nothing written)" ;;
+        esac
+    else
+        die "build artifacts are stale and stdin is not a TTY; re-run with --yes to proceed anyway (nothing written)"
+    fi
+}
 
 # ---------------------------------------------------------------------------
 # Safety and prerequisite checks (before touching the device).
@@ -122,7 +279,7 @@ case "$DEVICE" in
     /dev/*) ;;
     *) die "--device must be an absolute /dev/... block device path" ;;
 esac
-command -v realpath >/dev/null 2>&1 || die "realpath is required"
+command -v realpath >/dev/null 2>&1 || die "realpath is required (install: sudo apt-get install coreutils)"
 [ -e "$DEVICE" ] || die "$DEVICE does not exist"
 DEVICE="$(realpath -e -- "$DEVICE")" || die "could not resolve $DEVICE"
 [ -b "$DEVICE" ] || die "$DEVICE is not a block device"
@@ -171,18 +328,31 @@ if [ -n "$MOUNTS" ]; then
     echo "$MOUNTS" >&2
     die "refusing to overwrite $DEVICE: it has mounted filesystems"
 fi
+# Refuse layered block devices (LVM/dm-crypt/RAID/multipath) even when
+# unmounted; writing the raw disk would destroy active mappings/arrays.
+HOLDER_RC=0
+HOLDER_CONFLICTS="$(device_holder_conflicts "$DEVICE")" || HOLDER_RC=$?
+if [ "$HOLDER_RC" -eq 2 ]; then
+    die "lsblk failed enumerating block devices on $DEVICE"
+fi
+if [ -n "$HOLDER_CONFLICTS" ]; then
+    echo "$HOLDER_CONFLICTS" >&2
+    die "refusing to overwrite $DEVICE: it has layered block devices or active holders (LVM/dm-crypt/RAID/multipath)"
+fi
 SWAPS="$(swapon --show=NAME --noheadings 2>/dev/null)" \
     || die "swapon --show failed; cannot verify $DEVICE is not in use as swap"
 if grep -q "^${DEVICE}" <<< "$SWAPS"; then
     die "refusing to overwrite $DEVICE: it is in use as swap"
 fi
 
-command -v sfdisk >/dev/null 2>&1 || die "sfdisk is required"
-command -v mkfs.vfat >/dev/null 2>&1 || die "mkfs.vfat is required"
-command -v python3 >/dev/null 2>&1 || die "python3 is required"
-command -v lsblk >/dev/null 2>&1 || die "lsblk is required"
-command -v blockdev >/dev/null 2>&1 || die "blockdev is required"
-command -v rsync >/dev/null 2>&1 || command -v cp >/dev/null 2>&1 || die "rsync or cp is required"
+command -v sfdisk >/dev/null 2>&1 || die "sfdisk is required (install: sudo apt-get install util-linux)"
+command -v mkfs.vfat >/dev/null 2>&1 || die "mkfs.vfat is required (install: sudo apt-get install dosfstools)"
+command -v python3 >/dev/null 2>&1 || die "python3 is required (install: sudo apt-get install python3)"
+command -v lsblk >/dev/null 2>&1 || die "lsblk is required (install: sudo apt-get install util-linux)"
+command -v blockdev >/dev/null 2>&1 || die "blockdev is required (install: sudo apt-get install util-linux)"
+command -v findmnt >/dev/null 2>&1 || die "findmnt is required (install: sudo apt-get install util-linux)"
+command -v gzip >/dev/null 2>&1 || die "gzip is required to verify payload/debs/Packages.gz (install: sudo apt-get install gzip)"
+command -v rsync >/dev/null 2>&1 || command -v cp >/dev/null 2>&1 || die "rsync or cp is required (install: sudo apt-get install rsync)"
 
 [ -f "$ISO" ] || die "ISO not found: $ISO"
 ISO_BYTES="$(stat -c %s -- "$ISO")" || die "cannot stat ISO: $ISO"
@@ -196,7 +366,10 @@ grep -Eq ':[[:space:]]*start=' <<< "$ISO_PTABLE" \
     || die "ISO hybrid partition table contains no partitions: $ISO"
 if [ "$COPY_PAYLOAD" -eq 1 ]; then
     [ -d "$PAYLOAD" ] || die "payload directory not found: $PAYLOAD (use --no-copy to skip)"
+    verify_payload_tree "$PAYLOAD" "payload preflight"
 fi
+validate_iso "$ISO_BYTES"
+check_stale_artifacts
 
 # ---------------------------------------------------------------------------
 # Pick partition number: first slot (1..4) free in both MBR and GPT tables.
@@ -303,12 +476,31 @@ info "  ISO:              $ISO ($ISO_BYTES bytes, $ISO_SECTORS sectors)"
 info "  Device size:      $DEV_BYTES bytes"
 info "  Partition:        $PART_NUM (start sector $START_SECTOR, 1 MiB aligned, type 0x0c)"
 info "  MINT_DATA device: $PART_DEV (mkfs.vfat -F32 -n MINT_DATA)"
+echo
+
 if [ "$COPY_PAYLOAD" -eq 1 ]; then
     info "  Payload:          $PAYLOAD -> $PART_DEV/ (plus ISO/$ISO_NAME and tools/)"
 else
-    info "  Payload:          skipped (--no-copy)"
+    info "  Payload:          skipped (--no-copy: MINT_DATA will be empty; no payload/, ISO/ or tools/)"
 fi
 echo
+
+if [ "$YES" -ne 1 ]; then
+    if [ -t 0 ]; then
+        CONFIRM_REPLY=""
+        printf 'write-usb: Type "yes" to permanently ERASE %s (%s) and write the installer: ' \
+            "$DEVICE" "${DISK_INFO:-unknown}" >&2
+        read -r CONFIRM_REPLY || CONFIRM_REPLY=""
+        case "$CONFIRM_REPLY" in
+            yes|YES|y|Y) ;;
+            *) die "aborted by user (nothing written)" ;;
+        esac
+    else
+        die "stdin is not a TTY; re-run with --yes to confirm erasing $DEVICE"
+    fi
+else
+    info "  Confirmation:     --yes supplied (proceeding non-interactively)"
+fi
 
 MNT=""
 cleanup() {
@@ -507,17 +699,42 @@ if [ "$COPY_PAYLOAD" -eq 1 ]; then
     info "Copying replicator tools from $SCRIPT_DIR to $MNT/tools"
     cp -- "$SCRIPT_DIR/write-usb.sh" "$MNT/tools/write-usb.sh" \
         || die "cp failed copying $SCRIPT_DIR/write-usb.sh -> $PART_DEV/tools/"
+    chmod +x "$MNT/tools/write-usb.sh" 2>/dev/null \
+        || info "NOTE: could not chmod +x $PART_DEV/tools/write-usb.sh (FAT32 ignores POSIX modes)"
     if [ -f "$SCRIPT_DIR/replicate-usb.sh" ]; then
         cp -- "$SCRIPT_DIR/replicate-usb.sh" "$MNT/tools/replicate-usb.sh" \
             || die "cp failed copying $SCRIPT_DIR/replicate-usb.sh -> $PART_DEV/tools/"
-    else
-        info "WARNING: $SCRIPT_DIR/replicate-usb.sh not found; MINT_DATA/tools/ will lack the replicator"
-    fi
-    chmod +x "$MNT/tools/write-usb.sh" 2>/dev/null \
-        || info "NOTE: could not chmod +x $PART_DEV/tools/write-usb.sh (FAT32 ignores POSIX modes)"
-    if [ -f "$MNT/tools/replicate-usb.sh" ]; then
+        COPIED_REPLICATE=1
         chmod +x "$MNT/tools/replicate-usb.sh" 2>/dev/null \
             || info "NOTE: could not chmod +x $PART_DEV/tools/replicate-usb.sh (FAT32 ignores POSIX modes)"
+    else
+        warn "$SCRIPT_DIR/replicate-usb.sh not found; MINT_DATA/tools/ will lack the replicator"
+    fi
+    if [ -f "$SCRIPT_DIR/edumintation.sh" ]; then
+        cp -- "$SCRIPT_DIR/edumintation.sh" "$MNT/tools/edumintation.sh" \
+            || die "cp failed copying $SCRIPT_DIR/edumintation.sh -> $PART_DEV/tools/"
+        COPIED_EDUMINTATION=1
+        chmod +x "$MNT/tools/edumintation.sh" 2>/dev/null \
+            || info "NOTE: could not chmod +x $PART_DEV/tools/edumintation.sh (FAT32 ignores POSIX modes)"
+    else
+        info "note: $SCRIPT_DIR/edumintation.sh not present; not copied to tools/"
+    fi
+
+    info "Verifying copied payload, ISO and tools on $PART_DEV"
+    verify_payload_tree "$MNT" "post-write verification"
+    [ -f "$MNT/ISO/$ISO_NAME" ] \
+        || die "post-write verification failed: $PART_DEV/ISO/$ISO_NAME is missing"
+    [ "$(stat -c %s -- "$MNT/ISO/$ISO_NAME" 2>/dev/null || echo 0)" -eq "$ISO_BYTES" ] \
+        || die "post-write verification failed: ISO copy size mismatch on $PART_DEV/ISO/$ISO_NAME"
+    [ -f "$MNT/tools/write-usb.sh" ] \
+        || die "post-write verification failed: $PART_DEV/tools/write-usb.sh is missing"
+    if [ "$COPIED_REPLICATE" -eq 1 ]; then
+        [ -f "$MNT/tools/replicate-usb.sh" ] \
+            || die "post-write verification failed: $PART_DEV/tools/replicate-usb.sh is missing"
+    fi
+    if [ "$COPIED_EDUMINTATION" -eq 1 ]; then
+        [ -f "$MNT/tools/edumintation.sh" ] \
+            || die "post-write verification failed: $PART_DEV/tools/edumintation.sh is missing"
     fi
     sync
     umount "$MNT" \
@@ -527,6 +744,14 @@ if [ "$COPY_PAYLOAD" -eq 1 ]; then
 fi
 
 sync
-info "Done. Device $DEVICE now has: ISO partitions 1/2 and partition $PART_NUM (MINT_DATA)."
-info "Note: the ISO runs from partition 1/2; MINT_DATA is mounted by label at install time."
-info "MINT_DATA contains payload/, ISO/$ISO_NAME, and tools/ (write-usb.sh, replicate-usb.sh)."
+if [ "$COPY_PAYLOAD" -eq 1 ]; then
+    info "Done. Device $DEVICE now has: ISO partitions 1/2 and partition $PART_NUM (MINT_DATA)."
+    info "Note: the ISO runs from partition 1/2; MINT_DATA is mounted by label at install time."
+    tools_copied="tools/write-usb.sh"
+    [ "$COPIED_REPLICATE" -eq 1 ] && tools_copied="$tools_copied, tools/replicate-usb.sh"
+    [ "$COPIED_EDUMINTATION" -eq 1 ] && tools_copied="$tools_copied, tools/edumintation.sh"
+    info "MINT_DATA ($PART_DEV) contains: payload/ (debs/, apps/, files/, shared/), ISO/$ISO_NAME, and $tools_copied."
+else
+    info "Done. Device $DEVICE now has: ISO partitions 1/2 and partition $PART_NUM (MINT_DATA)."
+    info "MINT_DATA ($PART_DEV) is an empty FAT32 filesystem: --no-copy skipped payload/, ISO/ and tools/."
+fi

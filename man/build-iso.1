@@ -21,11 +21,19 @@ output ISO. The stock casper UUID is read from the ISO's own boot configuration.
 Run it from the repository root. The stock ISO, the output ISO and the preseed
 directory are selected with environment variables. The script refuses to build
 if the stock ISO is missing, if the preseed directory is missing or empty, or
-if the output path is the same file as the stock ISO. It requires
+if the output path is the same file as the stock ISO. Missing required tools
+produce install hints. The script requires
 .BR xorriso ,
 .B python3
 and
 .BR realpath .
+.PP
+It builds to a sibling temporary ISO and moves it over
+.B OUT_ISO
+only after all boot and preseed verification checks pass; a failed or
+interrupted rebuild therefore leaves any previous output ISO intact.
+.B TMPDIR
+selects the parent directory for temporary build files.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help
@@ -55,6 +63,9 @@ to overlay at
 .BR OUT_ISO " (default: " "out/linuxmint\-22.3\-autoinstall\.iso" ")"
 Output path for the remastered autoinstall ISO. It must not be the same file as
 .BR STOCK_ISO .
+.TP
+.BR TMPDIR " (default: " "/tmp" ")"
+Parent directory for temporary build files.
 .SH FILES
 .TP
 .I ./linuxmint\-22.3\-cinnamon\-64bit.iso
@@ -75,8 +86,11 @@ ISO built and verified, or
 was requested.
 .TP
 .B 1
-Error: stock ISO not found, required tool missing, preseed directory missing or
-empty, ISO build failed, or boot/preseed verification failed.
+Error: stock ISO not found, required tool missing (with install hint),
+preseed directory missing or empty, ISO build failed, or boot/preseed
+verification failed. A failed rebuild leaves the previous
+.B OUT_ISO
+untouched.
 .TP
 .B 2
 Unknown command\-line argument.
@@ -100,6 +114,7 @@ Show the options and current default paths:
 scripts/build-iso.sh --help
 .fi
 .SH SEE ALSO
+.BR edumintation (1),
 .BR refresh\-payload (1),
 .BR write\-usb (1),
 .BR test\-vm (1),

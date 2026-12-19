@@ -26,9 +26,22 @@
 #   --no-tui               Use plain prompts instead of whiptail/dialog
 #   --packages-file FILE   Read selected package names from FILE (one per line)
 #   --all-packages         Select all available delta packages (repacks missing debs)
-#   --yes, -y              Non-interactive: skip prompts/confirmation
+#   --yes, -y              Skip confirmation prompts only (package selection still
+#                          requires --packages-file, --all-packages, or interactive
+#                          chooser on a TTY)
+#   --dry-run              Preview only: verify retained artifact/baseline, report
+#                          base drift, delta packages (availability and sizes),
+#                          computed space, and shared/files plan; do not assemble a
+#                          payload or write a USB stick (--device optional; --yes not
+#                          required)
 #   --keep-work            Keep the temporary work/payload tree after success
 #   -h, --help             Show this help and exit
+#
+# Environment:
+#   TMPDIR                 Parent directory for the temporary work/payload tree
+#                          (default: /tmp). Needs several GB free for base payload,
+#                          shared/, files/, and selected debs; a preflight check
+#                          reports df details before copying.
 #
 # Examples:
 #   sudo /var/lib/edumintation/tools/replicate-usb.sh --device /dev/sdb
@@ -59,6 +72,10 @@ KEEP_WORK=0
 WORK_DIR=""
 TREE=""
 WRITE_OK=0
+DRY_RUN=0
+ARTIFACT_CHECK_RESULT=""
+DRIFT_CHANGED_COUNT=0
+DRIFT_MISSING_COUNT=0
 TREE_BYTES=0
 ISO_BYTES=0
 DEV_BYTES=0
@@ -119,6 +136,53 @@ RS_FAIL_PKG=""
 log()  { printf 'replicate-usb: %s\n' "$*"; }
 warn() { printf 'replicate-usb: WARNING: %s\n' "$*" >&2; }
 die()  { printf 'replicate-usb: ERROR: %s\n' "$*" >&2; exit 1; }
+
+# Print details and return 0 when the target disk (or any partition/holder of
+# it) has layered block devices or active holders: LVM, dm-crypt, MD RAID,
+# multipath, etc.  Returns 2 if lsblk failed.
+device_holder_conflicts() {
+    local device="$1" tree="" name type n h hb sl slave array_dir array
+    local -a queue=()
+    local -A seen=()
+    local idx=0 conflicts=""
+    if ! tree="$(lsblk -nrpo NAME,TYPE "$device" 2>/dev/null)"; then
+        return 2
+    fi
+    while read -r name type; do
+        [ -n "${name:-}" ] || continue
+        if [ -n "${type:-}" ] && [ "$type" != "disk" ] && [ "$type" != "part" ]; then
+            conflicts+="$name ($type)"$'\n'
+        fi
+        n="${name##*/}"
+        if [ -z "${seen[$n]:-}" ]; then
+            seen["$n"]=1
+            queue+=("$n")
+        fi
+    done <<< "$tree"
+    while [ "$idx" -lt "${#queue[@]}" ]; do
+        n="${queue[$idx]}"
+        idx=$((idx + 1))
+        for h in /sys/class/block/"$n"/holders/*; do
+            [ -e "$h" ] || continue
+            hb="${h##*/}"
+            conflicts+="/dev/$n is held by /dev/$hb"$'\n'
+            if [ -z "${seen[$hb]:-}" ]; then
+                seen["$hb"]=1
+                queue+=("$hb")
+            fi
+        done
+    done
+    for sl in /sys/class/block/*/slaves/*; do
+        [ -e "$sl" ] || continue
+        slave="${sl##*/}"
+        [ -n "${seen[$slave]:-}" ] || continue
+        array_dir="${sl%/slaves/*}"
+        array="${array_dir##*/}"
+        conflicts+="/dev/$array uses /dev/$slave as a member/slave"$'\n'
+    done
+    printf '%s' "$conflicts"
+    [ -n "$conflicts" ]
+}
 die_usage() { printf 'replicate-usb: ERROR: %s\n' "$*" >&2; usage >&2; exit 2; }
 
 usage() {
@@ -323,6 +387,8 @@ parse_args() {
                 shift ;;
             --all-packages)
                 ALL_PACKAGES=1; shift ;;
+            --dry-run)
+                DRY_RUN=1; shift ;;
             --yes|-y)
                 YES=1; shift ;;
             --keep-work)
@@ -348,6 +414,54 @@ default_iso() {
     else
         printf '%s\n' "$RETAINED_DIR/iso/linuxmint-22.3-autoinstall.iso"
     fi
+}
+
+check_retained_paths() {
+    local have_retained=0 repo_root
+    repo_root="$(cd -- "$SCRIPT_DIR/.." 2>/dev/null && pwd || printf '%s' "$SCRIPT_DIR/..")"
+    [[ -d "$RETAINED_DIR" ]] && have_retained=1
+    if [[ "$have_retained" -eq 0 && "$ISO_CUSTOM" -eq 0 && "$PAYLOAD_CUSTOM" -eq 0 ]]; then
+        die "retained deployment not found: $RETAINED_DIR (running from the repo on a machine without a retained installed deployment?). Suggestions: run on an installed Edumintation machine where /var/lib/edumintation exists, or pass explicit paths: --iso $repo_root/out/linuxmint-22.3-autoinstall.iso --payload $repo_root/payload (repo build output), or --iso /path/to.iso --payload /path/to/payload"
+    fi
+    if [[ "$have_retained" -eq 0 ]]; then
+        warn "retained deployment not found: $RETAINED_DIR; using supplied --iso/--payload (baseline will be derived from the ISO manifest and payload Packages.gz)"
+    fi
+    if [[ ! -f "$ISO" ]]; then
+        if [[ -f "$RETAINED_DIR/iso/linuxmint-22.3-autoinstall.iso" ]]; then
+            die "ISO not found: $ISO; found default retained ISO at $RETAINED_DIR/iso/linuxmint-22.3-autoinstall.iso (pass --iso PATH)"
+        fi
+        die "ISO not found: $ISO; suggestions: pass --iso PATH (repo build output: $repo_root/out/linuxmint-22.3-autoinstall.iso), build it with scripts/build-iso.sh, or check $RETAINED_DIR/iso"
+    fi
+    if [[ ! -d "$PAYLOAD_DIR" ]]; then
+        die "payload directory not found: $PAYLOAD_DIR; suggestions: pass --payload DIR (repo payload: $repo_root/payload), run scripts/refresh-payload.sh, or check $RETAINED_DIR/payload"
+    fi
+    if [[ "$have_retained" -eq 1 && "$PAYLOAD_CUSTOM" -eq 0 ]]; then
+        if [[ -f "$RETAINED_DIR/baseline-packages.tsv" ]]; then
+            log "retained baseline: $RETAINED_DIR/baseline-packages.tsv"
+        else
+            warn "retained baseline missing: $RETAINED_DIR/baseline-packages.tsv; will derive baseline from ISO manifest and payload Packages.gz"
+        fi
+    elif [[ "$have_retained" -eq 0 ]]; then
+        warn "baseline-packages.tsv unavailable without $RETAINED_DIR; baseline will be derived from ISO manifest and payload Packages.gz"
+    fi
+}
+
+# Fail early if TMPDIR/tmp cannot hold the temporary payload tree.
+check_work_free_space() {
+    local need_bytes="$1" label="${2:-work tree}"
+    local parent
+    parent="$(dirname -- "$WORK_DIR")"
+    local df_out avail_kb need_kb
+    df_out="$(df -Pk -- "$parent" 2>/dev/null)" || die "df failed checking free space for $parent"
+    avail_kb="$(awk 'NR==2 { print $4 }' <<< "$df_out")"
+    [[ "$avail_kb" =~ ^[0-9]+$ ]] || die "could not parse free space from df for $parent"
+    need_kb=$(( (need_bytes + 1023) / 1024 ))
+    if (( avail_kb < need_kb )); then
+        local df_human
+        df_human="$(df -h -- "$parent" 2>/dev/null || true)"
+        die "insufficient free space in $parent (TMPDIR=${TMPDIR:-/tmp}) for $label: need $(human_size "$need_bytes"), available $(( avail_kb * 1024 )) bytes; set TMPDIR to a larger filesystem or free space. df -h $parent: $df_human"
+    fi
+    log "work space preflight OK in $parent (TMPDIR=${TMPDIR:-/tmp}): need $(human_size "$need_bytes"), available $(( avail_kb * 1024 )) bytes"
 }
 
 # ---------------------------------------------------------------------------
@@ -394,12 +508,20 @@ check_device() {
         die "refusing to overwrite $DEVICE: it hosts the running root filesystem"
     fi
 
-    local mounts swaps
+    local mounts swaps holder_conflicts="" holder_rc=0
     mounts="$(lsblk -nrpo NAME,MOUNTPOINTS "$DEVICE" 2>/dev/null | awk 'NF>1 && $2!="" {print $1" -> "$2}')" \
         || die "lsblk failed inspecting mounts on $DEVICE"
     if [[ -n "$mounts" ]]; then
         printf '%s\n' "$mounts" >&2
         die "refusing to overwrite $DEVICE: it has mounted filesystems"
+    fi
+    holder_conflicts="$(device_holder_conflicts "$DEVICE")" || holder_rc=$?
+    if [[ "$holder_rc" -eq 2 ]]; then
+        die "lsblk failed enumerating block devices on $DEVICE"
+    fi
+    if [[ -n "$holder_conflicts" ]]; then
+        printf '%s\n' "$holder_conflicts" >&2
+        die "refusing to overwrite $DEVICE: it has layered block devices or active holders (LVM/dm-crypt/RAID/multipath)"
     fi
     swaps="$(swapon --show=NAME --noheadings 2>/dev/null)" \
         || die "swapon --show failed; cannot verify $DEVICE is not in use as swap"
@@ -441,6 +563,7 @@ verify_retained_artifact() {
             ( cd "$RETAINED_DIR" && sha256sum -c --quiet fingerprint.sha256 ) \
                 || die "retained artifact verification failed ($fp mismatch); refusing to continue"
             log "retained artifact fingerprint verified"
+            ARTIFACT_CHECK_RESULT="fingerprint verified against $fp"
             if [[ -f "$PAYLOAD_DIR/inventory.txt" ]]; then
                 verify_payload_inventory
             else
@@ -448,6 +571,7 @@ verify_retained_artifact() {
             fi
         else
             warn "no fingerprint.sha256 in $RETAINED_DIR; skipping retained artifact fingerprint check"
+            ARTIFACT_CHECK_RESULT="no fingerprint.sha256 in $RETAINED_DIR (skipped)"
             if [[ -f "$PAYLOAD_DIR/inventory.txt" ]]; then
                 verify_payload_inventory
             else
@@ -457,8 +581,10 @@ verify_retained_artifact() {
     else
         if [[ ! -f "$RETAINED_DIR/fingerprint.sha256" ]]; then
             warn "custom --iso/--payload supplied and no $RETAINED_DIR/fingerprint.sha256; skipping artifact verification"
+            ARTIFACT_CHECK_RESULT="skipped (custom --iso/--payload; no fingerprint.sha256)"
         else
             warn "custom --iso/--payload supplied; skipping verification against $RETAINED_DIR/fingerprint.sha256"
+            ARTIFACT_CHECK_RESULT="skipped (custom --iso/--payload supplied)"
         fi
     fi
 }
@@ -758,6 +884,8 @@ report_drift() {
     if ((${#missing[@]})); then
         mapfile -t missing < <(printf '%s\n' "${missing[@]}" | LC_ALL=C sort)
     fi
+    DRIFT_CHANGED_COUNT=${#changed[@]}
+    DRIFT_MISSING_COUNT=${#missing[@]}
     log "baseline drift on this machine: ${#changed[@]} version difference(s), ${#missing[@]} missing/removed"
     print_capped "baseline packages at a different version (reported, not cloned)" ${changed[@]+"${changed[@]}"}
     print_capped "baseline packages not installed on this machine (reported, not cloned)" ${missing[@]+"${missing[@]}"}
@@ -891,7 +1019,7 @@ load_missing_deb_controls() {
         DEB_SECTION["$pkg"]="$(installed_field "$pkg" Section)"
         DEB_DESC["$pkg"]="$(installed_field "$pkg" Description)"
         DEB_DEPENDS["$pkg"]="$(installed_field "$pkg" Depends)"
-        DEB_PREDEPENDS["$pkg"]="$(installed_field "$pkg" PreDepends)"
+        DEB_PREDEPENDS["$pkg"]="$(installed_field "$pkg" Pre-Depends)"
         DEB_PROVIDES["$pkg"]="$(installed_field "$pkg" Provides)"
         DEB_BREAKS["$pkg"]="$(installed_field "$pkg" Breaks)"
         DEB_CONFLICTS["$pkg"]="$(installed_field "$pkg" Conflicts)"
@@ -909,6 +1037,119 @@ build_candidate_provides() {
         [[ -n "${DEB_PROVIDES[$pkg]:-}" ]] || continue
         add_provides_entries CAND_PROV "$pkg" "${DEB_PROVIDES[$pkg]}"
     done
+}
+
+# Validate a dpkg-repack-produced .deb before adding it to the clone payload.
+# dpkg-repack snapshots the live installed files, so without this a modified
+# conffile (possibly containing secrets) or a file deleted from disk would be
+# shipped silently.  Requires the exact installed file list and unmodified
+# contents according to the installed md5sums/conffile hashes.
+validate_repacked_deb() {
+    local pkg="$1" deb="$2"
+    local dir valdir p listfile expected actual missing extra
+    local md5file="" f sum path got chash cpath clines
+    dir="$(dirname -- "$deb")"
+    valdir="$dir/validate"
+
+    got="$(dpkg-deb -f "$deb" Package 2>/dev/null || true)"
+    if [[ "$got" != "$pkg" ]]; then
+        warn "refusing repacked $pkg: Package field is '$got'"
+        return 1
+    fi
+    got="$(dpkg-deb -f "$deb" Version 2>/dev/null || true)"
+    if [[ -n "${INSTALLED[$pkg]:-}" && "$got" != "${INSTALLED[$pkg]}" ]]; then
+        warn "refusing repacked $pkg: Version field '$got' does not match installed ${INSTALLED[$pkg]}"
+        return 1
+    fi
+
+    rm -rf -- "$valdir"
+    mkdir -p -- "$valdir/fs" || { warn "cannot create validation dir $valdir"; return 1; }
+    listfile="$valdir/pkg.list"
+    if ! dpkg-query -L "$pkg" > "$listfile" 2>/dev/null || [[ ! -s "$listfile" ]]; then
+        warn "refusing repacked $pkg: cannot read installed package file list"
+        rm -rf -- "$valdir"; return 1
+    fi
+    if ! dpkg-deb -x "$deb" "$valdir/fs" >/dev/null 2>&1; then
+        warn "refusing repacked $pkg: .deb cannot be extracted for validation"
+        rm -rf -- "$valdir"; return 1
+    fi
+
+    expected="$valdir/expected.files"
+    actual="$valdir/actual.files"
+    : > "$expected"
+    while IFS= read -r p || [[ -n "${p:-}" ]]; do
+        [[ -n "${p:-}" ]] || continue
+        [[ "$p" == "/" ]] && continue
+        p="${p#/}"
+        [[ "$p" == "." ]] && continue
+        if [[ -d "/$p" && ! -L "/$p" ]]; then continue; fi
+        printf '%s\n' "$p" >> "$expected"
+    done < "$listfile"
+    if ! ( cd "$valdir/fs" && find . \( -type f -o -type l \) -printf '%P\n' | LC_ALL=C sort ) > "$actual"; then
+        warn "refusing repacked $pkg: cannot enumerate extracted files"
+        rm -rf -- "$valdir"; return 1
+    fi
+    LC_ALL=C sort -o "$expected" "$expected" || { rm -rf -- "$valdir"; return 1; }
+
+    missing="$(LC_ALL=C comm -23 "$expected" "$actual" | head -n 5 || true)"
+    if [[ -n "$missing" ]]; then
+        warn "refusing repacked $pkg: files missing from .deb: $(printf '%s ' $missing)"
+        rm -rf -- "$valdir"; return 1
+    fi
+    extra="$(LC_ALL=C comm -13 "$expected" "$actual" | head -n 5 || true)"
+    if [[ -n "$extra" ]]; then
+        warn "refusing repacked $pkg: .deb contains files outside the installed package list: $(printf '%s ' $extra)"
+        rm -rf -- "$valdir"; return 1
+    fi
+
+    for f in "/var/lib/dpkg/info/$pkg.md5sums" "/var/lib/dpkg/info/${pkg}:amd64.md5sums"; do
+        if [[ -f "$f" ]]; then md5file="$f"; break; fi
+    done
+    if [[ -z "$md5file" ]]; then
+        warn "refusing repacked $pkg: no installed md5sums file to validate file contents (supply a pristine .deb)"
+        rm -rf -- "$valdir"; return 1
+    fi
+    while IFS= read -r f || [[ -n "${f:-}" ]]; do
+        [[ -n "${f:-}" ]] || continue
+        sum="${f%% *}"
+        path="${f#"$sum"  }"
+        if [[ "$path" == "$f" ]]; then path="${f#"$sum" }"; fi
+        if [[ ! -f "$valdir/fs/$path" ]]; then
+            warn "refusing repacked $pkg: file missing from .deb: $path"
+            rm -rf -- "$valdir"; return 1
+        fi
+        got="$(md5sum -- "$valdir/fs/$path" | awk '{print $1}')"
+        if [[ "$got" != "$sum" ]]; then
+            warn "refusing repacked $pkg: file content differs from installed md5sums (modified file/conffile): $path; supply a pristine .deb"
+            rm -rf -- "$valdir"; return 1
+        fi
+    done < "$md5file"
+
+    clines="$(dpkg-query -W -f='${Conffiles}\n' "$pkg" 2>/dev/null || true)"
+    while IFS= read -r f; do
+        f="${f#"${f%%[![:space:]]*}"}"
+        [[ -n "$f" ]] || continue
+        cpath="${f%% *}"
+        chash="${f#* }"
+        chash="${chash%% *}"
+        [[ "$cpath" == /* ]] || continue
+        path="${cpath#/}"
+        if ! LC_ALL=C grep -qxF -- "$path" "$actual" 2>/dev/null; then
+            continue
+        fi
+        if [[ ! -f "$valdir/fs/$path" ]]; then
+            warn "refusing repacked $pkg: conffile missing from .deb: $cpath"
+            rm -rf -- "$valdir"; return 1
+        fi
+        got="$(md5sum -- "$valdir/fs/$path" | awk '{print $1}')"
+        if [[ "$chash" =~ ^[0-9a-fA-F]{32}$ && "$got" != "$chash" ]]; then
+            warn "refusing repacked $pkg: conffile differs from the installed package's recorded hash (modified conffile): $cpath; supply a pristine .deb"
+            rm -rf -- "$valdir"; return 1
+        fi
+    done <<< "$clines"
+
+    rm -rf -- "$valdir"
+    return 0
 }
 
 repack_package() {
@@ -932,6 +1173,9 @@ repack_package() {
     gotpkg="$(dpkg-deb -f "$deb" Package 2>/dev/null || true)"
     if [[ "$gotpkg" != "$pkg" ]]; then
         warn "dpkg-repack for $pkg produced unexpected package '$gotpkg'"
+        return 1
+    fi
+    if ! validate_repacked_deb "$pkg" "$deb"; then
         return 1
     fi
     # Clear old metadata association (if any) so indexing stores the repacked deb.
@@ -1706,7 +1950,7 @@ finalize_noninteractive_selection() {
 # Files prompt (before chooser so sizes are known).
 # ---------------------------------------------------------------------------
 maybe_prompt_files() {
-    [[ "$IS_TTY" -eq 1 && "$YES" -eq 0 && ${#FILES_DIRS[@]} -eq 0 ]] || return 0
+    [[ "$DRY_RUN" -eq 0 && "$IS_TTY" -eq 1 && "$YES" -eq 0 && ${#FILES_DIRS[@]} -eq 0 ]] || return 0
     local ans dir
     printf 'replicate-usb: Copy a folder into the admin home? [y/N] ' >&2
     IFS= read -r ans || ans=""
@@ -1961,13 +2205,97 @@ cleanup() {
     if [[ -n "${WORK_DIR:-}" && -d "$WORK_DIR" ]]; then
         if [[ "${KEEP_WORK:-0}" -eq 1 ]]; then
             log "work tree kept: $WORK_DIR"
-        elif [[ "${WRITE_OK:-0}" -eq 1 ]]; then
+        elif [[ "${WRITE_OK:-0}" -eq 1 || "${DRY_RUN:-0}" -eq 1 ]]; then
             rm -rf -- "$WORK_DIR" || true
         else
             printf 'replicate-usb: work tree left for troubleshooting: %s\n' "$WORK_DIR" >&2
         fi
     fi
     exit "$rc"
+}
+
+dry_run_report() {
+    local selected_bytes_total=0 pkg fdir
+    local explicit_selection=0
+    [[ "$ALL_PACKAGES" -eq 1 || -n "$PACKAGES_FILE" ]] && explicit_selection=1
+    if ((${#FINAL_SELECTED[@]})); then
+        selected_bytes_total="$(selected_bytes "${FINAL_SELECTED[@]}")"
+    fi
+    local total=$(( ISO_BYTES + BASE_PAYLOAD_BYTES + SHARED_BYTES + FILES_BYTES + selected_bytes_total ))
+
+    log "dry-run: artifact verification: ${ARTIFACT_CHECK_RESULT:-not run}"
+    log "dry-run: base drift: ${DRIFT_CHANGED_COUNT} version difference(s), ${DRIFT_MISSING_COUNT} missing/removed"
+
+    if ((${#DELTA_PKGS[@]} == 0)); then
+        log "dry-run: discovered delta packages: none"
+    else
+        log "dry-run: discovered delta packages (${#DELTA_PKGS[@]}):"
+        for pkg in "${DELTA_PKGS[@]}"; do
+            if [[ "${AVAILABLE[$pkg]:-0}" -eq 1 ]]; then
+                local size_text deb_note kind=""
+                if [[ -n "${DEB_FILE[$pkg]:-}" ]]; then
+                    size_text="$(human_size "${DEB_SIZE[$pkg]:-0}")"
+                    deb_note="$(basename -- "${DEB_FILE[$pkg]}")"
+                else
+                    size_text="repack (size unknown)"
+                    deb_note="dpkg-repack needed"
+                fi
+                if is_driver_pkg "$pkg"; then kind=" [driver/firmware]"; fi
+                log "  $pkg ${DEB_VER[$pkg]:-?} $size_text [available]$kind ($deb_note)"
+            else
+                log "  $pkg ${DEB_VER[$pkg]:-${INSTALLED[$pkg]:-?}} [unavailable: ${AVAIL_REASON[$pkg]:-unavailable}]"
+            fi
+        done
+    fi
+
+    local avail_delta_bytes=0
+    for pkg in ${DELTA_PKGS[@]+"${DELTA_PKGS[@]}"}; do
+        if [[ "${AVAILABLE[$pkg]:-0}" -eq 1 && -n "${DEB_FILE[$pkg]:-}" ]]; then
+            avail_delta_bytes=$(( avail_delta_bytes + ${DEB_SIZE[$pkg]:-0} ))
+        fi
+    done
+
+    log "dry-run: computed space:"
+    log "  ISO: $(human_size "$ISO_BYTES") ($ISO)"
+    log "  base payload: $(human_size "$BASE_PAYLOAD_BYTES") ($PAYLOAD_DIR)"
+    if [[ "$explicit_selection" -eq 1 ]]; then
+        log "  selected delta packages (${#FINAL_SELECTED[@]}): $(human_size "$selected_bytes_total")"
+    else
+        log "  selected delta packages: none specified (all available delta debs: $(human_size "$avail_delta_bytes"); pass --packages-file or --all-packages when writing)"
+    fi
+    log "  shared: $(human_size "$SHARED_BYTES")"
+    log "  files: $(human_size "$FILES_BYTES")"
+    log "  total: $(human_size "$total") + margin $(human_size "$SIZE_MARGIN") = $(human_size "$(( total + SIZE_MARGIN ))")"
+    if [[ -n "$DEVICE" ]]; then
+        if (( total + SIZE_MARGIN > DEV_BYTES )); then
+            warn "dry-run: does NOT fit on $DEVICE ($(human_size "$DEV_BYTES")): need $(human_size "$(( total + SIZE_MARGIN ))")"
+        else
+            log "dry-run: fits on $DEVICE ($(human_size "$DEV_BYTES")) with $(human_size "$(( DEV_BYTES - total - SIZE_MARGIN ))") to spare"
+        fi
+    else
+        log "dry-run: no --device supplied; stick capacity comparison skipped"
+    fi
+
+    if [[ "$NO_SHARED" -eq 1 ]]; then
+        log "dry-run: shared plan: keep base payload shared/ (--no-shared), $(human_size "$SHARED_BYTES")"
+    elif [[ -d /srv/shared ]]; then
+        log "dry-run: shared plan: clone /srv/shared -> MINT_DATA/shared/, $(human_size "$SHARED_BYTES")"
+    elif [[ -d "$PAYLOAD_DIR/shared" ]]; then
+        log "dry-run: shared plan: keep base payload shared/ -> MINT_DATA/shared/, $(human_size "$SHARED_BYTES")"
+    else
+        log "dry-run: shared plan: empty"
+    fi
+
+    if ((${#FILES_DIRS[@]})); then
+        log "dry-run: files plan: copy into MINT_DATA/files/ (symlinks dereferenced):"
+        for fdir in "${FILES_DIRS[@]}"; do
+            [[ -d "$fdir" ]] || die "--files path is not a directory: $fdir"
+            warn_about_dotfiles "$fdir"
+            log "  $fdir ($(human_size "$(dir_bytes "$fdir" L)"))"
+        done
+    else
+        log "dry-run: files plan: empty (pass --files DIR to include files)"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1995,19 +2323,30 @@ main() {
     require_root
     require_tools
 
-    if [[ "$YES" -eq 0 && "$IS_TTY" -eq 0 ]]; then
+    check_retained_paths
+
+    if [[ "$DRY_RUN" -eq 0 && "$YES" -eq 0 && "$IS_TTY" -eq 0 ]]; then
         die "refusing to write without --yes in non-interactive mode (use --yes, or run on a TTY)"
     fi
 
-    check_device
+    if [[ -n "$DEVICE" ]]; then
+        check_device
+    elif [[ "$DRY_RUN" -eq 0 ]]; then
+        die_usage "--device /dev/sdX is required (try --help)"
+    fi
 
-    [[ -f "$ISO" ]] || die "ISO not found: $ISO"
-    [[ -d "$PAYLOAD_DIR" ]] || die "payload directory not found: $PAYLOAD_DIR"
     ISO_BYTES="$(stat -c %s -- "$ISO")" || die "cannot stat ISO: $ISO"
+    [[ "$ISO_BYTES" -gt 0 ]] || die "ISO is empty: $ISO"
 
     WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/replicate-usb.XXXXXX")" \
-        || die "mktemp failed creating work directory"
+        || die "mktemp failed creating work directory under ${TMPDIR:-/tmp}"
     trap cleanup EXIT
+
+    BASE_PAYLOAD_BYTES="$(compute_payload_base_bytes)"
+    SHARED_BYTES="$(compute_shared_bytes)"
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        check_work_free_space "$(( BASE_PAYLOAD_BYTES + SHARED_BYTES + SIZE_MARGIN ))" "base payload + shared"
+    fi
 
     verify_retained_artifact
     derive_baseline
@@ -2045,13 +2384,11 @@ main() {
     elif [[ -n "$PACKAGES_FILE" ]]; then
         read_packages_file_selection
         finalize_noninteractive_selection
-    elif [[ "$YES" -eq 1 ]]; then
-        select_all_available
-        log "--yes given without an explicit package selection; defaulting to all available packages (drivers included)"
-        finalize_noninteractive_selection
+    elif [[ "$DRY_RUN" -eq 1 ]]; then
+        log "dry-run: no explicit package selection (--packages-file/--all-packages not given)"
     else
         if [[ "$IS_TTY" -ne 1 ]]; then
-            die "no TTY for interactive selection; pass --packages-file, --all-packages, or --yes"
+            die "no explicit package selection and no TTY for interactive selection; pass --packages-file FILE or --all-packages (--yes only skips confirmation prompts)"
         fi
         if [[ -n "$PICKER" ]]; then
             run_tui_chooser
@@ -2070,6 +2407,18 @@ main() {
     else
         log "selected delta packages (${#FINAL_SELECTED[@]}): ${FINAL_SELECTED[*]}"
     fi
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        dry_run_report
+        log "dry-run: exiting without building a payload or writing a USB stick"
+        return 0
+    fi
+
+    local selected_bytes_total=0
+    if ((${#FINAL_SELECTED[@]})); then
+        selected_bytes_total="$(selected_bytes "${FINAL_SELECTED[@]}")"
+    fi
+    check_work_free_space "$(( BASE_PAYLOAD_BYTES + SHARED_BYTES + FILES_BYTES + selected_bytes_total + SIZE_MARGIN ))" "payload tree (base + shared + files + selected debs)"
 
     assemble_payload_tree
     preflight_write

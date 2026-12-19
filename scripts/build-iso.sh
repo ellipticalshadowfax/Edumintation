@@ -62,9 +62,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -f "$STOCK_ISO" ] || die "stock ISO not found: $STOCK_ISO (set STOCK_ISO=/path/to/linuxmint-22.3-cinnamon-64bit.iso)"
-command -v xorriso >/dev/null 2>&1 || die "xorriso is required"
-command -v python3 >/dev/null 2>&1 || die "python3 is required"
-command -v realpath >/dev/null 2>&1 || die "realpath is required"
+command -v xorriso >/dev/null 2>&1 || die "xorriso is required (install: sudo apt-get install xorriso)"
+command -v python3 >/dev/null 2>&1 || die "python3 is required (install: sudo apt-get install python3)"
+command -v realpath >/dev/null 2>&1 || die "realpath is required (install: sudo apt-get install coreutils)"
 
 # Never let the build delete or overwrite its own input ISO.
 if [ -e "$OUT_ISO" ] && [ "$OUT_ISO" -ef "$STOCK_ISO" ]; then
@@ -75,7 +75,19 @@ fi
 
 mkdir -p "$(dirname "$OUT_ISO")"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mint-build-iso.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+# Build to a sibling temporary file so a failed or interrupted build never
+# destroys a previously good output ISO; only mv over OUT_ISO on full success.
+OUT_TMP="${OUT_ISO}.tmp.$$"
+cleanup() {
+    local rc=$?
+    if [ -n "${OUT_TMP:-}" ] && [ -e "$OUT_TMP" ]; then
+        rm -f -- "$OUT_TMP" || true
+    fi
+    rm -rf -- "$WORK" || true
+    return "$rc"
+}
+trap cleanup EXIT
+rm -f -- "$OUT_TMP"
 
 # ---------------------------------------------------------------------------
 # 1. Extract stock boot configuration files.
@@ -206,11 +218,10 @@ map_args=(-map "$WORK/preseed" /preseed)
 # ---------------------------------------------------------------------------
 # 4. Build remastered ISO, replaying El Torito + isohybrid boot metadata.
 # ---------------------------------------------------------------------------
-info "Writing $OUT_ISO"
-rm -f "$OUT_ISO"
+info "Writing $OUT_TMP (will atomically replace $OUT_ISO on success)"
 xorriso \
     -indev "$STOCK_ISO" \
-    -outdev "$OUT_ISO" \
+    -outdev "$OUT_TMP" \
     -volid "$VOLID" \
     -map "$WORK/grub.cfg" /boot/grub/grub.cfg \
     -map "$WORK/isolinux.cfg" /isolinux/isolinux.cfg \
@@ -221,16 +232,17 @@ xorriso \
     -commit \
     >"$WORK/xorriso-build.log" 2>&1 || { cat "$WORK/xorriso-build.log" >&2; die "xorriso build failed"; }
 
-[ -s "$OUT_ISO" ] || die "output ISO was not created"
+[ -s "$OUT_TMP" ] || die "output ISO was not created: $OUT_TMP"
+[ -e "$OUT_ISO" ] && [ "$OUT_TMP" -ef "$OUT_ISO" ] && die "temporary output collides with existing output: $OUT_TMP"
 
 # ---------------------------------------------------------------------------
 # 5. Verify ISO: El Torito BIOS+UEFI, hybrid MBR/GPT, preseed files, entries.
 # ---------------------------------------------------------------------------
 info "Verifying output ISO"
-TORITO_REPORT="$(xorriso -indev "$OUT_ISO" -report_el_torito plain 2>/dev/null)" \
-    || die "xorriso failed to inspect El Torito report of output ISO: $OUT_ISO"
-SYSAREA_REPORT="$(xorriso -indev "$OUT_ISO" -report_system_area plain 2>/dev/null)" \
-    || die "xorriso failed to inspect system area report of output ISO: $OUT_ISO"
+TORITO_REPORT="$(xorriso -indev "$OUT_TMP" -report_el_torito plain 2>/dev/null)" \
+    || die "xorriso failed to inspect El Torito report of output ISO: $OUT_TMP"
+SYSAREA_REPORT="$(xorriso -indev "$OUT_TMP" -report_system_area plain 2>/dev/null)" \
+    || die "xorriso failed to inspect system area report of output ISO: $OUT_TMP"
 
 echo "$TORITO_REPORT" | grep -Eq '^El Torito boot img *: *[0-9]+ +BIOS +y' \
     || { echo "$TORITO_REPORT" >&2; die "El Torito BIOS boot image missing"; }
@@ -249,7 +261,7 @@ echo "$SYSAREA_REPORT" | grep -E '^(System area summary|MBR partition  |MBR part
 
 # Verify extracted boot configs contain the auto entry plus stock entries.
 mkdir -p "$WORK/verify-configs"
-xorriso -indev "$OUT_ISO" -osirrox on \
+xorriso -indev "$OUT_TMP" -osirrox on \
     -extract /boot/grub/grub.cfg "$WORK/verify-configs/grub.cfg" \
     -extract /isolinux/live.cfg "$WORK/verify-configs/live.cfg" \
     -extract /isolinux/isolinux.cfg "$WORK/verify-configs/isolinux.cfg" \
@@ -268,13 +280,18 @@ mkdir -p "$WORK/verify-preseed"
 while IFS= read -r rel; do
     [ -n "$rel" ] || continue
     mkdir -p "$WORK/verify-preseed/$(dirname "$rel")"
-    xorriso -indev "$OUT_ISO" -osirrox on \
+    xorriso -indev "$OUT_TMP" -osirrox on \
         -extract "/preseed/$rel" "$WORK/verify-preseed/$rel" >/dev/null 2>&1 \
         || die "/preseed/$rel missing from output ISO"
     cmp -s "$PRESEED_DIR/$rel" "$WORK/verify-preseed/$rel" \
         || die "/preseed/$rel content differs in output ISO"
     info "  verified /preseed/$rel"
 done < "$PRESEED_FILE_LIST"
+
+# Publish atomically only after every verification passed.
+mv -f -- "$OUT_TMP" "$OUT_ISO" \
+    || die "failed to move built ISO into place: $OUT_TMP -> $OUT_ISO (previous output, if any, was left untouched)"
+OUT_TMP=""
 
 SIZE_BYTES="$(stat -c %s "$OUT_ISO")" || die "could not stat output ISO: $OUT_ISO"
 SIZE_SECTORS=$(( (SIZE_BYTES + 511) / 512 ))

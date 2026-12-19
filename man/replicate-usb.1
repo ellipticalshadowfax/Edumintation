@@ -68,6 +68,11 @@ newer baseline package version, or that \fIBreaks\fR or \fIConflicts\fR with
 the baseline, is marked unavailable and cannot be selected. Base packages are
 never upgraded.
 .PP
+Repacked debs are validated before use: Package and Version must match the
+installed package, the file list must equal dpkg\-query \-L, and files must
+match installed md5sums and recorded conffile hashes; a modified or missing
+file marks the package unavailable (supply a pristine deb).
+.PP
 Hardware drivers/firmware delta packages (for example \fInvidia*\fR,
 \fIfirmware*\fR, \fI*\-microcode\fR, \fIlinux\-image*\fR,
 \fIlinux\-modules*\fR, \fIlinux\-headers*\fR, \fIlinux\-generic*\fR,
@@ -104,6 +109,23 @@ temporary work tree is removed after a successful write unless
 .B \-\-keep\-work
 is given; on failure it is left for troubleshooting.
 .PP
+With
+.B \-\-dry\-run
+the script previews without building a payload or writing a stick: it verifies
+the retained artifact/fingerprint, reports base drift, lists delta packages
+with availability and sizes, shows computed space and the shared/files plan,
+then exits. \fB\-\-device\fR is optional for a dry run and
+.B \-\-yes
+is not required, but the script still requires root. The temporary work tree
+under
+.B TMPDIR
+is checked for free space before copying; retained\-artifact path errors
+include suggestions for explicit
+.B \-\-iso
+or
+.B \-\-payload
+paths.
+.PP
 Run as root (\fBsudo\fR or \fBpkexec\fR). Requires \fBxorriso\fR, \fBdpkg\fR,
 \fBdpkg\-deb\fR, \fBdpkg\-query\fR, \fBdpkg\-scanpackages\fR,
 \fBdpkg\-repack\fR, \fBgzip\fR, \fBsha256sum\fR, \fBblockdev\fR, \fBlsblk\fR,
@@ -115,6 +137,8 @@ Run as root (\fBsudo\fR or \fBpkexec\fR). Requires \fBxorriso\fR, \fBdpkg\fR,
 Whole USB/removable disk to overwrite. Required and destructive. Must be an
 absolute \fI/dev/...\fR path to a block device that is not a partition, not
 read\-only, not the root disk, not mounted, and not in use as swap.
+It is also refused when it has layered block devices or active holders
+(LVM, dm\-crypt, MD RAID, multipath), even when unmounted.
 .TP
 .BI \-\-iso " PATH"
 Installer ISO to write (default: the first \fI*.iso\fR in
@@ -155,9 +179,23 @@ group) and repack missing debs when possible. Mutually exclusive with
 \fB\-\-packages\-file\fR.
 .TP
 .BR \-\-yes ", " \-y
-Non\-interactive: skip prompts and the write confirmation. With no explicit
-package selection it defaults to all available packages (drivers included).
-Required when stdin is not a TTY.
+Skip confirmation prompts only. It does
+.B not
+select packages: non\-interactive runs must pass
+.B \-\-packages\-file
+or
+.B \-\-all\-packages
+or the script fails; with a TTY the interactive chooser is used. Also skips
+the write confirmation.
+.TP
+.B \-\-dry\-run
+Preview only: verify the retained artifact/fingerprint, report base drift,
+list delta packages (availability and sizes), computed space and the
+shared/files plan; do not assemble a payload or write a USB stick.
+\fB\-\-device\fR is optional and
+.B \-\-yes
+is not required; root is still required, and a non\-TTY run without
+\fB\-\-packages\-file\fR or \fB\-\-all\-packages\fR still fails.
 .TP
 .B \-\-keep\-work
 Keep the temporary work/payload tree after success.
@@ -169,7 +207,11 @@ without touching any device.
 .TP
 .BR TMPDIR " (default: " "/tmp" ")"
 Parent directory for the temporary work tree
-(\fBTMPDIR/replicate\-usb.XXXXXX\fR).
+(\fBTMPDIR/replicate\-usb.XXXXXX\fR). Free space there is checked by a
+preflight (df details are reported if insufficient; needs several GB for base
+payload, shared/, files/ and selected debs), so set
+.B TMPDIR
+to a larger filesystem if needed.
 .SH FILES
 .TP
 .I /var/lib/edumintation/
@@ -247,6 +289,7 @@ Show help:
 scripts/replicate-usb.sh --help
 .fi
 .SH SEE ALSO
+.BR edumintation (1),
 .BR write\-usb (1),
 .BR refresh\-payload (1),
 .BR build\-iso (1),

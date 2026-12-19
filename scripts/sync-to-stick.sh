@@ -3,13 +3,15 @@
 # No ISO rebuild, no reflash, no reformat, no root.
 #
 # Before any destructive change the target is verified to be a vfat filesystem
-# labelled MINT_DATA. For a real sync the changes that --delete will remove or
-# overwrite are printed, then confirmation is requested interactively or via
-# --yes when stdin is not a TTY.
+# labelled MINT_DATA (also under --dry-run). For a real sync the changes that
+# --delete will remove or overwrite are printed, then confirmation is requested
+# interactively or via --yes when stdin is not a TTY. --dry-run prints the same
+# planned-change summary and the refresh-payload.sh commands it would run, and
+# changes nothing (no prompt, no writes).
 #
 # Layout:
 #   staging/files/**            -> $MNT/files/**        (mirrored to user's home at install)
-#   staging/shared/**           -> $MNT/shared/**      (copied to /srv/shared, read-only for restricted user)
+#   staging/shared/**           -> $MNT/shared/**       (copied to /srv/shared, read-only for restricted user)
 #   staging/debs/*.deb          -> resolved deps + added to $MNT/debs repo + extra-packages.txt
 #   staging/apps/<app>/**       -> $MNT/apps/<app>/**  (replaces old AppImage/tarball in that app dir;
 #                                                        e.g. apps/comaps/ prebuilt payload)
@@ -28,14 +30,25 @@ usage() {
 Usage: $(basename "$0") [--mount PATH] [--staging DIR] [--no-debs] [--dry-run] [--yes]
 
 Copies staged changes from staging/ onto the mounted MINT_DATA partition in place.
-  --mount PATH    MINT_DATA mount point (default: /media/\$USER/MINT_DATA,
-                  or auto-mounted with udisksctl if present)
+  --mount PATH    MINT_DATA mount point (default: /media/\$SUDO_USER/MINT_DATA or
+                  /media/\$USER/MINT_DATA, or auto-mounted with udisksctl if present)
   --staging DIR   staging directory (default: $STAGING)
   --no-debs       skip .deb dependency resolution / repo sync
-  --dry-run       show what would be copied, change nothing
+  --dry-run       show planned changes and commands, validate the target, change
+                  nothing (no prompt, no writes)
   --yes, -y       skip the interactive 'Proceed? [y/N]' confirmation (required
-                  when stdin is not a TTY)
+                  when stdin is not a TTY for a real sync)
   -h, --help      show this help and exit
+
+Environment:
+  STAGING=DIR     staging directory (default: <repo>/staging; override with --staging)
+
+Notes:
+  Sync is in-place: no formatting, no ISO writes. It uses rsync --delete for
+  files/, shared/ and apps/<app>/: files removed from staging are deleted from
+  the stick. Caveat: an empty staging/<dir> is skipped, so clearing every file
+  out of a staging directory does not propagate deletions to the stick.
+  Staged .deb files are merged into the stick repo and never deleted.
 EOF
 }
 
@@ -82,20 +95,45 @@ done
 log() { echo "sync-to-stick: $*"; }
 die() { echo "sync-to-stick: ERROR: $*" >&2; exit 1; }
 
-[ -d "$STAGING" ] || die "staging directory not found: $STAGING"
+command -v rsync >/dev/null 2>&1 || die "rsync is required (install: sudo apt-get install rsync)"
+command -v findmnt >/dev/null 2>&1 || die "findmnt is required (install: sudo apt-get install util-linux)"
+
+[ -d "$STAGING" ] || die "staging directory not found: $STAGING (create it with: mkdir -p staging/files staging/shared staging/debs staging/apps, or pass --staging DIR / set STAGING=DIR)"
 
 if [ -z "$MOUNT" ]; then
-    USER_NAME="${USER:-$(id -un)}"
-    if [ -d "/media/$USER_NAME/MINT_DATA" ]; then
-        MOUNT="/media/$USER_NAME/MINT_DATA"
+    AUTO_MOUNT=""
+    for candidate_user in "${SUDO_USER:-}" "${USER:-}" "$(id -un 2>/dev/null || true)"; do
+        [ -n "$candidate_user" ] || continue
+        candidate="/media/$candidate_user/MINT_DATA"
+        if [ -d "$candidate" ]; then
+            AUTO_MOUNT="$candidate"
+            break
+        fi
+    done
+    if [ -n "$AUTO_MOUNT" ]; then
+        MOUNT="$AUTO_MOUNT"
     elif command -v udisksctl >/dev/null 2>&1 && [ -e /dev/disk/by-label/MINT_DATA ]; then
         MOUNT="$(udisksctl mount -b /dev/disk/by-label/MINT_DATA 2>/dev/null | sed -n 's/.* at \(.*\)\.$/\1/p')"
+        if [ -z "$MOUNT" ] && command -v udisksctl >/dev/null 2>&1; then
+            die "could not auto-mount MINT_DATA with udisksctl (install: sudo apt-get install udisks2; mount it manually and pass --mount PATH)"
+        fi
     fi
 fi
-[ -n "$MOUNT" ] && [ -d "$MOUNT" ] || die "MINT_DATA not mounted (mount it, or pass --mount PATH)"
+HINT_USER="${SUDO_USER:-${USER:-$(id -un 2>/dev/null || echo user)}}"
+[ -n "$MOUNT" ] && [ -d "$MOUNT" ] || die "MINT_DATA not mounted for ${HINT_USER} (looked under /media/${HINT_USER}/MINT_DATA; mount it or pass --mount PATH)"
 [ -d "$MOUNT/debs" ] && [ -d "$MOUNT/files" ] || die "$MOUNT does not look like MINT_DATA (missing debs/ or files/)"
 log "MINT_DATA: $MOUNT"
 log "staging:   $STAGING"
+
+# Always validate target filesystem and label, including under --dry-run.
+FS_TYPE="$(findmnt -n -o FSTYPE --target "$MOUNT" 2>/dev/null || true)"
+FS_LABEL="$(findmnt -n -o LABEL --target "$MOUNT" 2>/dev/null || true)"
+if [ "${FS_TYPE,,}" != "vfat" ]; then
+    die "$MOUNT is not a vfat filesystem (found: ${FS_TYPE:-unknown}); refusing to sync"
+fi
+if [ "$FS_LABEL" != "MINT_DATA" ]; then
+    die "$MOUNT is not labelled MINT_DATA (found: ${FS_LABEL:-none}); refusing to sync"
+fi
 
 # -L dereferences symlinks in staging so symlinked folders/files from elsewhere on
 # the share are copied as real files (FAT32 MINT_DATA cannot store symlinks).
@@ -105,61 +143,104 @@ if [ "$DRY_RUN" = 1 ]; then
     RSYNC_OPTS=("${RSYNC_DRY_OPTS[@]}")
 fi
 
+DEBS_SRC="$STAGING/debs"
+shopt -s nullglob
+deb_files=("$DEBS_SRC"/*.deb)
+shopt -u nullglob
+
+SUMMARY_FOUND=0
+SUMMARY_DETAIL_LIMIT=20
+summarize_rsync() {
+    local label="$1" src="$2" dest="$3"; shift 3
+    local out line added=0 changed=0 deleted=0
+    local -a details=()
+    out="$(rsync "${RSYNC_DRY_OPTS[@]}" --delete "$@" "$src" "$dest" 2>/dev/null || true)"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        case "$line" in
+            \*deleting*)
+                deleted=$((deleted + 1))
+                if ((${#details[@]} < SUMMARY_DETAIL_LIMIT)); then
+                    details+=("delete:  $(printf '%s' "$line" | sed 's/^\*deleting[[:space:]]*//')")
+                fi
+                ;;
+            '>f+++++++++'*)
+                added=$((added + 1))
+                if ((${#details[@]} < SUMMARY_DETAIL_LIMIT)); then
+                    details+=("add:     ${line#* }")
+                fi
+                ;;
+            '>f'*)
+                changed=$((changed + 1))
+                if ((${#details[@]} < SUMMARY_DETAIL_LIMIT)); then
+                    details+=("replace: ${line#* }")
+                fi
+                ;;
+        esac
+    done <<< "$out"
+    if [ "$added" -eq 0 ] && [ "$changed" -eq 0 ] && [ "$deleted" -eq 0 ]; then
+        log "  $label: no changes"
+    else
+        SUMMARY_FOUND=1
+        log "  $label: $added new, $changed changed/replaced, $deleted deleted"
+        local d
+        for d in "${details[@]}"; do
+            log "    $d"
+        done
+        local total=$((added + changed + deleted))
+        if [ "$total" -gt "${#details[@]}" ]; then
+            log "    ... $((total - ${#details[@]})) more change(s) not listed"
+        fi
+    fi
+}
+
+log "Planned changes on $MOUNT:"
+if [ "$DRY_RUN" = 1 ]; then
+    log "  (dry run: nothing will be written or deleted, no prompt)"
+fi
+if [ -d "$STAGING/files" ] \
+    && [ -n "$(find "$STAGING/files" -mindepth 1 -print -quit 2>/dev/null || true)" ]; then
+    if [ -d "$MOUNT/files" ]; then
+        summarize_rsync "files/" "$STAGING/files/" "$MOUNT/files/" --exclude='.DS_Store'
+    else
+        log "  files/: will create $MOUNT/files and copy staged files"
+        SUMMARY_FOUND=1
+    fi
+fi
+if [ -d "$STAGING/shared" ] \
+    && [ -n "$(find "$STAGING/shared" -mindepth 1 -print -quit 2>/dev/null || true)" ]; then
+    if [ -d "$MOUNT/shared" ]; then
+        summarize_rsync "shared/" "$STAGING/shared/" "$MOUNT/shared/"
+    else
+        log "  shared/: will create $MOUNT/shared and copy staged files"
+        SUMMARY_FOUND=1
+    fi
+fi
+for appdir in "$STAGING/apps"/*/; do
+    [ -d "$appdir" ] || continue
+    app="$(basename "$appdir")"
+    [ -n "$(find "$appdir" -mindepth 1 -print -quit 2>/dev/null || true)" ] || continue
+    dest="$MOUNT/apps/$app"
+    if [ -d "$MOUNT/apps" ]; then
+        summarize_rsync "apps/$app/" "$appdir" "$dest/"
+    else
+        log "  apps/$app/: will create $MOUNT/apps/$app and copy staged files"
+        SUMMARY_FOUND=1
+    fi
+done
+if [ "$NO_DEBS" = 1 ]; then
+    [ "${#deb_files[@]}" -eq 0 ] || log "  debs/: ${#deb_files[@]} staged .deb(s) skipped (--no-debs)"
+elif [ "${#deb_files[@]}" -gt 0 ]; then
+    log "  debs/: ${#deb_files[@]} staged .deb(s) will be dependency-resolved and merged into $MOUNT/debs/"
+    SUMMARY_FOUND=1
+else
+    log "  debs/: no staged .deb changes"
+fi
+if [ "$SUMMARY_FOUND" -eq 0 ]; then
+    log "  (no staged changes detected)"
+fi
+
 if [ "$DRY_RUN" = 0 ]; then
-    FS_TYPE="$(findmnt -n -o FSTYPE --target "$MOUNT" 2>/dev/null || true)"
-    FS_LABEL="$(findmnt -n -o LABEL --target "$MOUNT" 2>/dev/null || true)"
-    if [ "${FS_TYPE,,}" != "vfat" ]; then
-        die "$MOUNT is not a vfat filesystem (found: ${FS_TYPE:-unknown}); refusing to sync"
-    fi
-    if [ "$FS_LABEL" != "MINT_DATA" ]; then
-        die "$MOUNT is not labelled MINT_DATA (found: ${FS_LABEL:-none}); refusing to sync"
-    fi
-
-    SUMMARY_FOUND=0
-    summarize_rsync() {
-        local src="$1" dest="$2"; shift 2
-        local out line
-        out="$(rsync "${RSYNC_DRY_OPTS[@]}" --delete "$@" "$src" "$dest" 2>/dev/null || true)"
-        while IFS= read -r line; do
-            [ -n "$line" ] || continue
-            case "$line" in
-                \*deleting*)
-                    SUMMARY_FOUND=1
-                    log "  will delete:    $(printf '%s' "$line" | sed 's/^\*deleting[[:space:]]*//')"
-                    ;;
-                '>f'*)
-                    case "$line" in
-                        *+++++++++*) ;;
-                        *)
-                            SUMMARY_FOUND=1
-                            log "  will overwrite: ${line#* }"
-                            ;;
-                    esac
-                    ;;
-            esac
-        done <<<"$out"
-    }
-
-    log "Planned changes on $MOUNT:"
-    if [ -d "$STAGING/files" ] && [ -d "$MOUNT/files" ] \
-        && [ -n "$(find "$STAGING/files" -mindepth 1 -print -quit 2>/dev/null || true)" ]; then
-        summarize_rsync "$STAGING/files/" "$MOUNT/files/" --exclude='.DS_Store'
-    fi
-    if [ -d "$STAGING/shared" ] && [ -d "$MOUNT/shared" ] \
-        && [ -n "$(find "$STAGING/shared" -mindepth 1 -print -quit 2>/dev/null || true)" ]; then
-        summarize_rsync "$STAGING/shared/" "$MOUNT/shared/"
-    fi
-    for appdir in "$STAGING/apps"/*/; do
-        [ -d "$appdir" ] || continue
-        app="$(basename "$appdir")"
-        [ -n "$(find "$appdir" -mindepth 1 -print -quit 2>/dev/null || true)" ] || continue
-        dest="$MOUNT/apps/$app"
-        [ -d "$dest" ] && summarize_rsync "$appdir" "$dest/"
-    done
-    if [ "$SUMMARY_FOUND" -eq 0 ]; then
-        log "  (no files will be deleted or overwritten)"
-    fi
-
     if [ "$YES" -ne 1 ]; then
         if [ -t 0 ]; then
             printf 'sync-to-stick: Proceed? [y/N] ' >&2
@@ -223,21 +304,19 @@ done
 
 # 4. Extra .deb drop-ins: resolve deps on this online workstation, then copy the
 #    updated local repo + extra-packages.txt to the stick.
-DEBS_SRC="$STAGING/debs"
 if [ "$DRY_RUN" = 0 ]; then
     mkdir -p "$DEBS_SRC"
 fi
-shopt -s nullglob
-deb_files=("$DEBS_SRC"/*.deb)
-shopt -u nullglob
 if [ "$NO_DEBS" = 1 ]; then
     [ "${#deb_files[@]}" -eq 0 ] || log "skipping .deb sync (--no-debs)"
 elif [ "${#deb_files[@]}" -gt 0 ]; then
     log "resolving ${#deb_files[@]} staged .deb file(s) (online, updates payload/debs)"
     if [ "$DRY_RUN" = 1 ]; then
+        cmd="$(printf '%q' "$PROJECT_DIR/scripts/refresh-payload.sh") $(printf '%q' --skip-apps) $(printf '%q' --skip-files)"
         for deb in "${deb_files[@]}"; do
-            log "would run: refresh-payload.sh --deb $(basename "$deb") --skip-apps --skip-files"
+            cmd+=" $(printf '%q' --deb) $(printf '%q' "$deb")"
         done
+        log "would run: $cmd"
     else
         args=(--skip-apps --skip-files)
         for deb in "${deb_files[@]}"; do

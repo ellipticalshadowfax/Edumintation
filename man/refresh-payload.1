@@ -1,4 +1,4 @@
-.TH REFRESH-PAYLOAD 1 "2026-12-17" "Edumintation" "Mint Autoinstaller Manual"
+.TH REFRESH-PAYLOAD 1 "2026-12-18" "Edumintation" "Mint Autoinstaller Manual"
 .SH NAME
 refresh\-payload.sh \- build the offline MINT_DATA payload (local APT repo, apps, files)
 .SH SYNOPSIS
@@ -27,8 +27,11 @@ downloads the latest stable FreeCAD x86_64 AppImage, the pinned PrusaSlicer
 .IR payload/apps/ ,
 with README files recording URL, version and sha256;
 .IP \(bu 2
-unpacks the Verdad AppImage zip into
-.IR payload/apps/verdad/ ;
+stages the Verdad Linux x86_64 AppImage into
+.I payload/apps/verdad/
+(removing older Verdad AppImages) and writes a README recording file, version,
+source, size, sha256 and install destinations. No release zip is required and
+no zip/unzip tool is used;
 .IP \(bu 2
 mirrors
 .I ~/.sword
@@ -59,18 +62,31 @@ drops superseded copies, and writes
 .I payload/base\-updates.tsv
 as sorted \fIname\fR<TAB>\fIversion\fR<TAB>\fIsha256\fR lines.
 .PP
+The Verdad AppImage is resolved before any APT work from, in order:
+.B VERDAD_APPIMAGE
+(an existing regular file),
+.IR assets/verdad\-*\-Linux\-x86_64\.AppImage ,
+.IR staging/appimage/verdad/verdad\-*\-Linux\-x86_64\.AppImage ,
+or an existing
+.IR payload/apps/verdad/ .
+If none is found the script fails before touching the payload. There is no
+release zip and no zip/unzip tool is required.
+.PP
 It is safe to re\-run: existing downloads are reused and
 .I Packages.gz
-is rebuilt. Internet access is required on the build host. The default refresh
-requires the Verdad zip at
-.IR assets/verdad\-linux\-x86_64\.zip
-(or
-.BR VERDAD_ZIP );
-use
+is rebuilt. Internet access is required on the build host.
 .B \-\-skip\-apps
-only for a basic repository\-only build, which leaves the Verdad, FreeCAD,
-PrusaSlicer and Calibre payloads absent (provisioning then fails on the missing
-apps).
+is for a basic repository\-only build; it warns that provisioning requires
+Verdad, FreeCAD, PrusaSlicer and Calibre app payloads and will fail at install
+time unless
+.I payload/apps/
+already contains them. When run as root/sudo, the default
+.B SWORD_SRC
+is root's home, not your user's
+.IR ~/.sword ;
+set
+.B SWORD_SRC
+explicitly in that case.
 .SH OPTIONS
 .TP
 .BI \-\-deb " PATH"
@@ -81,11 +97,33 @@ to
 and pull its missing dependencies. May be given more than once. Must be an
 amd64 package.
 .TP
+.BI \-\-payload " DIR"
+Write the payload to
+.I DIR
+instead of
+.IR payload/ .
+Alias for
+.BR PAYLOAD_DIR=DIR .
+.B \-\-payload=DIR
+is also accepted.
+The directory must be dedicated: the script refuses
+.BR / ,
+.BR $HOME ,
+directories containing the repository, and existing non\-empty directories
+without the marker
+.BR .edumintation\-payload
+(new or empty directories receive the marker; the checkout's own
+.I payload/
+is trusted).
+.TP
 .B \-\-skip\-apps
-Skip FreeCAD, Calibre and Verdad downloads (APT repository only).
+Skip FreeCAD, PrusaSlicer, Calibre and Verdad staging (APT repository only).
+Warns that provisioning requires all four app payloads and will fail unless
+they are already present under
+.IR payload/apps/ .
 .TP
 .B \-\-skip\-files
-Skip copying
+Skip copying/mirroring
 .IR ~/.sword .
 .TP
 .B \-\-update\-base
@@ -95,10 +133,10 @@ and record them in
 .IR payload/base\-updates.tsv .
 Needs
 .B xorriso
-and the ISO. Kernel/boot\-chain packages (\fIlinux\-image*\fR,
-\fIlinux\-modules*\fR, \fIlinux\-headers*\fR, \fIlinux\-generic*\fR,
-\fIlinux\-signed*\fR, \fIgrub*\fR, \fIshim*\fR) are excluded in v1;
-\fIlinux\-firmware\fR is included.
+and the ISO. Kernel/boot\-chain packages
+(\fIlinux\-image*\fR, \fIlinux\-modules*\fR, \fIlinux\-headers*\fR,
+\fIlinux\-generic*\fR, \fIlinux\-signed*\fR, \fIgrub*\fR, \fIshim*\fR) are
+excluded in v1; \fIlinux\-firmware\fR is included.
 .TP
 .BI \-\-iso " PATH"
 Installer ISO used by
@@ -118,7 +156,8 @@ local repository alongside the packages in the configuration file.
 Package list file containing package names and build\-host APT sources.
 .TP
 .BR PAYLOAD_DIR " (default: " "<repo>/payload" ")"
-Payload output directory.
+Payload output directory (also settable with
+.BR \-\-payload ).
 .TP
 .BR SCRATCH_DIR " (default: " "${XDG_CACHE_HOME:-$HOME/.cache}/mint\-autoinstall" ")"
 Scratch and cache directory used during the refresh.
@@ -129,9 +168,16 @@ Throwaway APT state directory.
 .BR SWORD_SRC " (default: " "~/.sword" ")"
 SWORD data source directory mirrored into
 .IR payload/files/.sword/ .
+When running as root/sudo the default is root's home; set this explicitly.
 .TP
-.BR VERDAD_ZIP " (default: " "<repo>/assets/verdad\-linux\-x86_64\.zip" ")"
-Verdad AppImage zip input.
+.BR VERDAD_APPIMAGE
+Path to an existing Verdad AppImage file. When unset, the script searches
+.IR assets/ ,
+.IR staging/appimage/verdad/ ,
+then
+.I payload/apps/verdad/
+for
+.IR verdad\-*\-Linux\-x86_64\.AppImage .
 .TP
 .BR ISO " (default: " "<repo>/out/linuxmint\-22.3\-autoinstall\.iso" ")"
 Installer ISO used by
@@ -148,16 +194,19 @@ Package list and build\-host APT source lines.
 Local APT repository: downloaded
 .I .deb
 packages plus
-.I Packages.gz
-.
+.IR Packages.gz .
 .TP
 .I payload/apps/
-Downloaded AppImages and tarballs, with per\-app README and sha256 files.
+Downloaded AppImages and tarballs, with per\-app README and sha256 files. The
+Verdad directory README records source, version, sha256 and destinations
+.RB ( /opt/verdad/verdad.AppImage ,
+.IR /usr/local/bin/verdad ,
+.IR /usr/share/applications/verdad.desktop ,
+icon).
 .TP
 .I payload/files/
 User files to copy into the admin home, including mirrored
-.I .sword/
-.
+.IR .sword/ .
 .TP
 .I payload/shared/
 Shared files copied to
@@ -171,10 +220,9 @@ Optional sorted base package upgrade list (\fIname\fR<TAB>\fIversion\fR<TAB>\fIs
 written by
 .BR \-\-update\-base .
 .TP
-.I assets/verdad\-linux\-x86_64\.zip
-Default Verdad AppImage zip (gitignored; required unless overridden or
-.B \-\-skip\-apps
-is used).
+.I assets/verdad\-*\-Linux\-x86_64\.AppImage
+Default search location for the Verdad AppImage (place the file there or use
+.BR VERDAD_APPIMAGE ).
 .SH EXIT STATUS
 .TP
 .B 0
@@ -183,7 +231,7 @@ Payload refreshed (or help shown).
 .B 1
 Error: missing required tool or configuration, invalid
 .BR \-\-deb ,
-download or dependency closure failure, missing Verdad zip, or
+download or dependency closure failure, missing Verdad AppImage, or
 .B \-\-update\-base
 failure (missing
 .B xorriso
@@ -192,24 +240,30 @@ or ISO, or apt download/closure failure).
 .B 2
 Invalid command\-line usage.
 .SH EXAMPLES
-Full payload refresh using the Verdad zip from
-.I assets/
-:
+Full payload refresh with a Verdad AppImage in
+.IR assets/ :
 .PP
 .nf
-scripts/refresh-payload.sh
+scripts/refresh\-payload.sh
 .fi
 .PP
-Refresh with an explicit Verdad zip path:
+Refresh with an explicit Verdad AppImage path:
 .PP
 .nf
-VERDAD_ZIP=/path/to/verdad-linux-x86_64.zip scripts/refresh-payload.sh
+VERDAD_APPIMAGE=/path/to/verdad\-VERSION\-Linux\-x86_64\.AppImage \\
+  scripts/refresh\-payload.sh
 .fi
 .PP
-Repository\-only refresh for a basic build:
+Write the payload to another directory:
 .PP
 .nf
-scripts/refresh-payload.sh --skip-apps --skip-files
+scripts/refresh\-payload.sh \-\-payload /srv/work/payload
+.fi
+.PP
+Repository\-only refresh for a basic build (warns about missing apps):
+.PP
+.nf
+scripts/refresh\-payload.sh \-\-skip\-apps \-\-skip\-files
 .fi
 .PP
 Add extra packages or a dropped
@@ -217,23 +271,24 @@ Add extra packages or a dropped
 :
 .PP
 .nf
-scripts/refresh-payload.sh --skip-apps --skip-files extra-pkg
-scripts/refresh-payload.sh --deb /path/to/local.deb
+scripts/refresh\-payload.sh \-\-skip\-apps \-\-skip\-files extra\-pkg
+scripts/refresh\-payload.sh \-\-deb /path/to/local.deb
 .fi
 .PP
 Include newer repository versions of the ISO's base packages (after building
 the ISO):
 .PP
 .nf
-scripts/refresh-payload.sh --update-base --iso out/linuxmint-22.3-autoinstall.iso
+scripts/refresh\-payload.sh \-\-update\-base \-\-iso out/linuxmint\-22.3\-autoinstall\.iso
 .fi
 .PP
 Show help:
 .PP
 .nf
-scripts/refresh-payload.sh --help
+scripts/refresh\-payload.sh \-\-help
 .fi
 .SH SEE ALSO
+.BR edumintation (1),
 .BR build\-iso (1),
 .BR write\-usb (1),
 .BR replicate\-usb (1),

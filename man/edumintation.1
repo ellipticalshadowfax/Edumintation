@@ -1,0 +1,243 @@
+.TH EDUMINTATION 1 "2026-12-18" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+edumintation.sh \- interactive TUI/CLI entry point for the Edumintation autoinstaller
+.SH SYNOPSIS
+.B edumintation.sh
+.RI [ command ]
+.SH DESCRIPTION
+.B edumintation.sh
+is the unified, ease\-of\-use entry point for the Linux Mint 22.3 autoinstaller.
+It drives the existing tools in
+.IR scripts/ ,
+shows a status dashboard, and offers guided interactive actions for building
+the remastered ISO, fetching the offline payload, writing a USB stick, syncing
+staged changes, testing in a VM, and cloning an installed machine.
+.PP
+Run it as your normal user, NOT with sudo/root. The interactive UI refuses to
+run as root; it spawns
+.B sudo
+only for the
+.B write\-usb.sh
+and
+.B replicate\-usb.sh
+steps, and does so after leaving whiptail/dialog so the password prompt works
+on the terminal. Long actions are logged under
+.I ~/.cache/edumintation/logs/
+and finish with a summary and pause. Interactive Clone runs directly on the
+terminal so its chooser/confirmation gets a TTY (its log records only the
+command and exit status).
+The interactive front end uses
+.B whiptail
+when available, else
+.BR dialog ,
+else a plain numbered\-prompt menu. The plain menu can be forced with
+.B \-\-no\-tui
+(TTY optional). The chosen stock ISO and output ISO are saved in
+.IR ~/.config/edumintation.conf ;
+stock ISO detection order is env
+.BR STOCK_ISO ,
+the config file, then the repo root
+.IR linuxmint\-22.3\-cinnamon\-64bit\.iso .
+.PP
+The script never partitions, erases a device, or starts a VM without an
+explicit interactive selection and confirmation. Write USB requires a safe
+disk picker plus a two\-step confirmation (including typing
+.BR ERASE );
+Clone requires the retained artifact at
+.I /var/lib/edumintation
+(or developer mode with the repo's replicator).
+.SH COMMANDS
+.TP
+.B (none)
+Interactive menu (or
+.B \-\-no\-tui
+plain numbered menu) with status dashboard.
+.TP
+.B \-\-no\-tui
+Force plain numbered\-prompt menus even when whiptail/dialog is installed.
+.TP
+.B status
+Print a plain\-text status dashboard (stock ISO, built ISO, payload index and
+required apps, staging, mounted MINT_DATA, retained artifact/clone
+availability, VM state, tool presence) and exit 0. Non\-interactive.
+.TP
+.B doctor
+Print a preflight report with
+.BR [OK] ,
+.B [WARN]
+and
+.B [FAIL]
+lines (preseed files, ISO freshness, payload, staging, tools, free space,
+write\-usb floor, VM/replicator helpers). Exits 0 if there are no failures,
+else 1.
+.TP
+.BR \-h ", " \-\-help
+Show help and exit.
+.PP
+An unknown command or extra argument exits 2.
+.SH INTERACTIVE ACTIONS
+.TP
+.B Build remastered ISO
+Guided stock ISO prompt; runs
+.B scripts/build\-iso.sh
+with
+.BR STOCK_ISO ,
+.B PRESEED_DIR
+and
+.BR OUT_ISO ,
+and saves the chosen stock/output paths to
+.IR ~/.config/edumintation.conf .
+.TP
+.B Fetch offline payload
+Guided
+.BR \-\-skip\-apps / \-\-skip\-files / \-\-update\-base
+flags and optional extra packages; runs
+.BR refresh\-payload.sh .
+.TP
+.B Write USB stick
+Safe whole\-USB disk picker and two\-step erase confirmation; runs
+.B sudo scripts/write\-usb.sh \-\-device ... \-\-yes
+after leaving the TUI.
+.TP
+.B Sync changes to stick
+Shows
+.B sync\-to\-stick.sh \-\-dry\-run
+output, confirms, then runs the real sync as your user (no sudo).
+.TP
+.B Test in VM (QEMU/KVM)
+Start (BIOS or UEFI, fresh or existing), status, screenshot, stop, and clean
+(confirmed) via
+.BR test\-vm.sh .
+.TP
+.B Clone this machine
+Available only if
+.I /var/lib/edumintation
+is present (tools replicator, or repo developer mode); safe disk picker, then
+interactive package chooser or all\-available delta packages
+.RB ( \-\-all\-packages \-\-yes ).
+.TP
+.B Doctor / preflight
+Same report as the
+.B doctor
+command.
+.TP
+.B Quit
+Exit the menu.
+.SH ENVIRONMENT
+.TP
+.B STOCK_ISO
+Stock Linux Mint ISO path (overrides config and repo default).
+.TP
+.B PRESEED_DIR
+Preseed directory passed to
+.BR build\-iso.sh .
+.TP
+.B OUT_ISO
+Output remastered ISO path.
+.TP
+.BR PAYLOAD_DIR " / " PAYLOAD
+Payload directory for status/actions (default
+.IR payload/ ).
+.TP
+.B STAGING
+Staging directory for sync actions (default
+.IR staging/ ).
+.TP
+.B VERDAD_APPIMAGE
+Verdad AppImage path passed through to
+.BR refresh\-payload.sh .
+.TP
+.B TMPDIR
+Temporary directory parent used by invoked build/refresh tools.
+.TP
+.B EDUMINTATION_CONFIG
+Optional override for the config file path
+.RB (default
+.IR ~/.config/edumintation.conf ).
+.SH FILES
+.TP
+.I ~/.config/edumintation.conf
+Saved
+.B STOCK_ISO
+and
+.B OUT_ISO
+settings (written by the TUI).
+.TP
+.I ~/.cache/edumintation/logs/
+Logs of long actions, timestamped per action.
+.TP
+.I scripts/build\-iso.sh
+ISO remaster tool invoked by Build ISO.
+.TP
+.I scripts/refresh\-payload.sh
+Payload tool invoked by Fetch payload.
+.TP
+.I scripts/write\-usb.sh
+Stick writer invoked via
+.B sudo
+by Write USB.
+.TP
+.I scripts/sync\-to\-stick.sh
+In\-place sync tool invoked by Sync changes.
+.TP
+.I scripts/test\-vm.sh
+QEMU/KVM harness invoked by Test in VM.
+.TP
+.I /var/lib/edumintation/tools/replicate\-usb.sh
+Retained replicator used by Clone this machine on installed machines.
+.SH EXIT STATUS
+.TP
+.B 0
+Action/command completed, help shown, or
+.B status
+printed.
+.TP
+.B 1
+.B doctor
+found one or more failures, or the interactive UI was invoked as root.
+.TP
+.B 2
+Unknown command or unexpected argument.
+.SH EXAMPLES
+Open the interactive menu as your normal user:
+.PP
+.nf
+scripts/edumintation.sh
+.fi
+.PP
+Run a non\-interactive preflight report:
+.PP
+.nf
+scripts/edumintation.sh doctor
+.fi
+.PP
+Print the status dashboard or force plain menus:
+.PP
+.nf
+scripts/edumintation.sh status
+scripts/edumintation.sh \-\-no\-tui
+.fi
+.PP
+Build with an explicit stock ISO:
+.PP
+.nf
+STOCK_ISO=/path/to/linuxmint\-22.3\-cinnamon\-64bit.iso scripts/edumintation.sh
+.fi
+.PP
+Show help:
+.PP
+.nf
+scripts/edumintation.sh \-\-help
+.fi
+.SH SEE ALSO
+.BR build\-iso (1),
+.BR refresh\-payload (1),
+.BR write\-usb (1),
+.BR replicate\-usb (1),
+.BR sync\-to\-stick (1),
+.BR test\-vm (1),
+.BR mint\-autoinstall (7),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

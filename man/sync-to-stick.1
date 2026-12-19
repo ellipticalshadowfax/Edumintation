@@ -21,7 +21,14 @@ prints a summary of what it will copy, and prompts
 .B Proceed? [y/N]
 on a terminal (or requires
 .B \-\-yes
-when standard input is not a TTY).
+when standard input is not a TTY for a real sync).
+.PP
+.B \-\-dry\-run
+performs the same target validation (vfat, label
+.BR MINT_DATA ),
+prints the planned\-change summary and the actual
+.B refresh\-payload.sh \-\-skip\-apps \-\-skip\-files \-\-deb ...
+command it would run, changes nothing, and does not prompt.
 .PP
 The sync is in\-place:
 .I staging/files/
@@ -60,9 +67,11 @@ the ISO and writing the stick again.
 .TP
 .BI \-\-mount " PATH"
 .B MINT_DATA
-mount point. The default is
+mount point. Auto\-detection checks
+.I /media/$SUDO_USER/MINT_DATA
+then
 .I /media/$USER/MINT_DATA
-or the partition is auto\-mounted with
+and tries
 .B udisksctl
 if present.
 .TP
@@ -70,7 +79,8 @@ if present.
 Staging directory. The default is
 .I staging/
 in the repository root (also settable with
-.BR STAGING ).
+.BR STAGING ,
+shown in \fB\-\-help\fR).
 .TP
 .B \-\-no\-debs
 Skip
@@ -78,21 +88,26 @@ Skip
 dependency resolution and repository sync.
 .TP
 .B \-\-dry\-run
-Show what would be copied and change nothing.
+Validate the target and show planned changes and commands; change nothing and
+do not prompt.
 .TP
 .BR \-\-yes ", " \-y
 Skip the interactive
 .B Proceed? [y/N]
-confirmation (required when standard input is not a TTY).
+confirmation (required when standard input is not a TTY for a real sync).
 .TP
 .BR \-h ", " \-\-help
-Show usage and exit.
+Show usage (including
+.B STAGING
+and the
+.B \-\-delete
+caveat) and exit.
 .SH ENVIRONMENT
 .TP
 .BR STAGING " (default: " "<repo>/staging" ")"
 Staging directory when
 .B \-\-staging
-is not given.
+is not given (override with \fB\-\-staging\fR).
 .SH SAFETY
 The script refuses to run unless the staging directory exists, the mount point
 is mounted, it looks like
@@ -170,6 +185,7 @@ Non\-interactive sync:
 scripts/sync-to-stick.sh --yes
 .fi
 .SH SEE ALSO
+.BR edumintation (1),
 .BR write\-usb (1),
 .BR refresh\-payload (1),
 .BR mint\-autoinstall (7),

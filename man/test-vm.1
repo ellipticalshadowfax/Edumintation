@@ -11,16 +11,39 @@ test\-vm.sh \- QEMU/KVM BIOS/UEFI test harness for the autoinstall ISO and paylo
 runs the remastered ISO in a QEMU/KVM virtual machine for offline testing of
 the installer, dialogs and provisioning. On
 .B start
-it creates qcow2 target disk(s) and a FAT32
+it checks required tools (and OVMF when
+.BR \-\-mode " uefi" )
+before
+.B \-\-fresh
+deletes any disks, creates qcow2 target disk(s) and a FAT32
 .B MINT_DATA
 image populated from
 .I payload/
 if they do not exist, then boots the ISO. The VM runs with
 .B \-nic none
 (no network). It exposes an HMP monitor socket and a QMP socket in the work
-directory and tracks the running QEMU process with a pid file. Helper actions
-drive the VM through the monitor sockets, capture screenshots, inspect an
-installed disk with guestfish, or boot an installed target disk directly.
+directory and tracks the running QEMU process with a pid file. The active VM is
+recorded in
+.IR $SCRATCH/mint\-vm\-current ;
+.B status, stop, screenshot, key, type, hmp
+and
+.B qmp
+default to the active VM when
+.BR \-\-mode ,
+.B \-\-name
+or
+.B \-\-work
+is omitted (falling back to the only running
+.IR $SCRATCH/mint\-vm\-*/qemu\.pid ).
+If no VM is running but the marker file exists, helper actions and
+.B clean
+use the recorded work directory; clean also removes the marker.
+.B start
+refuses to run if any VM under
+.I $SCRATCH
+is already running. Helper actions drive the VM through the monitor sockets,
+capture screenshots, inspect an installed disk with guestfish, or boot an
+installed target disk directly.
 .PP
 The tool does not touch real disks. Every disk, image, variable file, pid file
 and socket it creates or deletes lives inside its work directory (by default
@@ -41,22 +64,26 @@ file inside that directory are written.
 .B start
 Create disks and the
 .B MINT_DATA
-image if needed and boot the ISO. Refuses if a VM is already running in the
-work directory.
+image if needed and boot the ISO. Refuses if any VM under
+.I $SCRATCH
+is already running (not only the same work directory).
 .TP
 .B stop
-Shut down the VM and remove its pid file.
+Shut down the VM and remove its pid file (defaults to active VM).
 .TP
 .B status
-Show whether the VM is running and its work directory.
+Show whether the VM is running and its work directory (defaults to active VM).
 .TP
 .BI screenshot " [FILE]"
 Save a PNG screenshot (default:
-.IR WORK/screenshot\-<ts>.png ).
+.IR WORK/screenshot\-<ts>\.png ,
+defaulting to the active VM).
 Requires ImageMagick
 .B convert
 (or
-.BR import ).
+.BR import );
+.B convert
+is checked before the screendump.
 The path must not contain whitespace.
 .TP
 .BI key " <combo> " ...
@@ -81,7 +108,7 @@ Send a QMP command, for example
 Stop the VM and delete its work directory (disks included). Requires
 confirmation, or
 .B \-\-yes
-for non\-interactive use.
+for non\-interactive use. Also removes the active\-VM marker when it points here.
 .TP
 .BI check\-installed " DISK"
 Try to inspect an installed qcow2 via
@@ -100,6 +127,14 @@ Boot
 directly (no ISO) for visual checks. Requires an existing
 .IR target1\.qcow2 .
 .SH OPTIONS
+.TP
+.BI \-\-scratch " DIR"
+Scratch root for VM work directories (default:
+.IR $SCRATCH ,
+normally
+.IR ${XDG_CACHE_HOME:-$HOME/.cache}/mint\-autoinstall/scratch ).
+Alias for setting
+.BR SCRATCH .
 .TP
 .BR \-\-mode " bios|uefi"
 Firmware mode (default:
@@ -156,7 +191,7 @@ Recreate target disks and the
 .B MINT_DATA
 image on start. Prints what will be deleted; prompts unless
 .B \-\-yes
-is given.
+is given. Required tool and OVMF checks run before any disks are deleted.
 .TP
 .BI \-\-hold\-ms " N"
 Key hold time for sendkey (default: 100).
@@ -173,25 +208,28 @@ Show help and exit.
 .SH ENVIRONMENT
 .TP
 .BR SCRATCH " (default: " "${XDG_CACHE_HOME:-$HOME/.cache}/mint\-autoinstall/scratch" ")"
-Parent directory for default work directories.
+Parent directory for default work directories (override with
+.BR \-\-scratch ).
 .TP
 .BR MODE " (default: " "bios" ")"
 Default firmware mode.
 .TP
-.BR NAME
+.B NAME
 Default VM name used for the work directory.
 .TP
-.BR WORK
+.B WORK
 Default work directory.
 .TP
-.BR ISO
+.B ISO
 Default remastered ISO path.
 .TP
-.BR PAYLOAD
+.B PAYLOAD
 Default payload directory.
 .TP
-.BR TARGETS " (default: 1), " TARGET_SIZE " (default: 40G), " MEM " (default: 4096), " SMP " (default: 2), " DATA_SIZE " (default: 512M), " HOLD_MS " (default: 100)"
-Defaults for the corresponding options.
+.BR TARGETS " (default: 1), " TARGET_SIZE " (default: 40G), " MEM " (default: 4096), " SMP " (default: 2), " DATA_SIZE " (default: 512M), " HOLD_MS " (default: 100), " TARGET_RESERVE_GIB " (default: 20)"
+Defaults for the corresponding options. Options override these environment
+variables; all are documented in
+.BR \-\-help .
 .SH SAFETY
 The harness uses only files in its work directory. It never writes to host
 block devices. Destructive actions are limited to the work directory:
@@ -213,6 +251,14 @@ when standard input is not a TTY. Do not point
 at a directory containing unrelated files, because
 .B clean
 deletes it.
+.PP
+.B start
+and
+.B \-\-fresh
+also run a free\-space preflight on the nearest existing parent of the work
+directory before creating assets: the auto\-sized MINT_DATA image (current
+blocks reclaimable when recreated), TARGET_RESERVE_GIB GiB per new target
+qcow2 (default 20), and a 128 MiB margin must fit in available space.
 .SH FILES
 .TP
 .I WORK/target1.qcow2 (and targetN.qcow2)
@@ -227,6 +273,10 @@ with
 .B mkfs.vfat
 and
 .BR mcopy .
+.TP
+.I $SCRATCH/mint\-vm\-current
+Path of the active VM work directory (used by helper actions when
+\fB\-\-mode\fR/\fB\-\-name\fR/\fB\-\-work\fR are omitted; normally under the scratch root).
 .TP
 .I WORK/qemu.pid
 PID file of the running QEMU process.
@@ -270,11 +320,18 @@ scripts/test-vm.sh key --mode bios tab ret
 scripts/test-vm.sh type --mode bios 'mint-test'
 .fi
 .PP
-Check status, then stop the VM:
+Check status, then stop the VM (both default to the active VM recorded in
+$SCRATCH/mint-vm-current when mode/name/work are omitted):
 .PP
 .nf
-scripts/test-vm.sh status --mode bios
-scripts/test-vm.sh stop --mode bios
+scripts/test-vm.sh status
+scripts/test-vm.sh stop
+.fi
+.PP
+Use a different scratch root:
+.PP
+.nf
+scripts/test-vm.sh start --mode bios --scratch /path/to/scratch --fresh
 .fi
 .PP
 Boot the installed target disk directly, or remove the work directory:
@@ -290,6 +347,7 @@ Show help:
 scripts/test-vm.sh --help
 .fi
 .SH SEE ALSO
+.BR edumintation (1),
 .BR build\-iso (1),
 .BR write\-usb (1),
 .BR mint\-autoinstall (7),

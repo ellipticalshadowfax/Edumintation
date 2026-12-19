@@ -5,13 +5,34 @@ write\-usb.sh \- write the remastered ISO to a USB stick and create a MINT_DATA 
 .B write\-usb.sh
 .B \-\-device
 .I /dev/sdX
-.B \-\-yes
+.RB [ \-\-yes ]
 .RI [ options ]
 .SH DESCRIPTION
 .B write\-usb.sh
 writes the remastered ISO to a USB whole\-disk device and creates a
 .B MINT_DATA
 partition in the first free partition slot (usually 3):
+.IP "0." 4
+runs preflight checks: payload
+.I debs/Packages.gz
+exists and passes
+.BR "gzip \-t" ;
+required app payloads exist
+.RI ( apps/verdad ,
+.IR apps/freecad ,
+.I apps/prusaslicer
+each with an AppImage, and
+.I apps/calibre
+with a tarball); the ISO contains
+.I /preseed/provision\.sh
+and an autoinstall boot entry (checked with
+.BR xorriso );
+warns if
+.I preseed/*
+is newer than the ISO or
+.I config/packages\.list
+is newer than
+.IR Packages\.gz .
 .IP "1." 4
 dd the hybrid ISO to the device (partitions 1 and 2 come from the ISO);
 .IP "2." 4
@@ -27,17 +48,22 @@ on that partition;
 mount it and copy
 .I payload/
 .RB ( debs/ ", " apps/ ", " files/ ", " shared/ " and optional "
-.IR extra\-packages.txt / base\-updates.tsv ),
+.IR extra\-packages\.txt / base\-updates\.tsv ),
 copy the ISO to
 .IR ISO/ <name> .iso,
 and copy
-.B write\-usb.sh
-and
+.BR write\-usb.sh ,
 .B replicate\-usb.sh
+and
+.B edumintation.sh
 from the script's own directory into
-.IR tools/ ;
+.IR tools/
+.RB ( edumintation\.sh
+is copied when present);
 .IP "5." 4
-verify the ISO copy size and unmount.
+post\-write verify the copied ISO size,
+.IR Packages\.gz ,
+required app dirs and tools, then unmount.
 .PP
 The target must hold the ISO partitions plus the payload, the ISO file copy
 (~3.1 GB) in
@@ -45,15 +71,16 @@ The target must hold the ISO partitions plus the payload, the ISO file copy
 and a 128 MiB margin; a 16 GB stick is the practical floor. The script
 refuses a smaller device before any write.
 .PP
-Both
 .B \-\-device
-and
-.B \-\-yes
-are required. With no arguments the script prints usage and exits without
-touching any device. It must be run as root. The target device must be a
-whole USB/removable disk. The script displays the disk name, model, serial and
-size, the ISO path, the chosen partition number and the payload path before
-writing.
+is required. On a TTY, without
+.BR \-\-yes ,
+the script displays the disk model/serial/size and asks for confirmation
+before writing; when standard input is not a TTY it requires
+.BR \-\-yes .
+With no arguments the script prints usage and exits without touching any
+device. It must be run as root. The target device must be a whole USB/removable
+disk. The script displays the disk name, model, serial and size, the ISO path,
+the chosen partition number and the payload path before writing.
 .PP
 The
 .B MINT_DATA
@@ -69,11 +96,13 @@ absolute
 path.
 .TP
 .BR \-\-yes ", " \-y
-Confirm that you really want to erase that device. Required.
+Confirm non\-interactively. Required when standard input is not a TTY; on a
+TTY the script prompts after showing the device model/serial/size unless this
+option is supplied.
 .TP
 .BI \-\-iso " PATH"
 Remastered ISO (default:
-.IR out/linuxmint\-22.3\-autoinstall\.iso
+.IR out/linuxmint\-22\.3\-autoinstall\.iso
 in the repository root).
 .TP
 .BI \-\-payload " DIR"
@@ -88,7 +117,9 @@ but skip copying
 .IR payload/ ,
 .IR ISO/ ,
 and
-.IR tools/ .
+.IR tools/ ;
+.B MINT_DATA
+is left empty.
 .TP
 .BR \-h ", " \-\-help
 Show help and do nothing.
@@ -107,12 +138,29 @@ is not given.
 This script is destructive: it erases the whole target device, including every
 existing partition and any existing
 .BR MINT_DATA .
-It refuses to run unless both
-.B \-\-device
-and
+It refuses to run without
+.BR \-\-device ,
+requires root, requires
 .B \-\-yes
-are supplied, it is run as root, and the target passes all of the following
-checks:
+when non\-interactive, and checks that the target passes all of the following
+before any write:
+.IP \(bu 2
+preflight payload and ISO validation passed (valid
+.I debs/Packages.gz
+via
+.BR "gzip \-t" ,
+required
+.I apps/verdad ,
+.I apps/freecad ,
+.I apps/prusaslicer ,
+.I apps/calibre ,
+and an ISO containing
+.I /preseed/provision\.sh
+and an autoinstall boot entry; stale
+.I preseed/*
+or
+.I config/packages\.list
+produces a warning/confirmation);
 .IP \(bu 2
 the path is an absolute
 .I /dev/...
@@ -127,7 +175,10 @@ the target is a removable or USB device (checked with
 .BR lsblk );
 .IP \(bu 2
 the target does not host the running root filesystem, has no mounted
-filesystems, and is not in use as swap;
+the target does not host the running root filesystem, has no mounted
+filesystems, is not in use as swap, and has no layered block devices or
+active holders (LVM, dm\-crypt, MD RAID, multipath; checked even when
+unmounted);
 .IP \(bu 2
 the ISO exists, is at least 1 MiB, and has a parseable hybrid partition table;
 .IP \(bu 2
@@ -167,14 +218,15 @@ VFAT EFI System Partition, about 5 MiB (from the ISO).
 FAT32
 .B MINT_DATA
 partition in the first free slot (usually 3), holding
-.IR debs/ ", " apps/ ", " files/ ", " shared/ , "
+.IR debs/ ", " apps/ ", " files/ ", " shared/ ,
 .I tools/
-(\fBwrite\-usb.sh\fR, \fBreplicate\-usb.sh\fR),
+(\fBwrite\-usb.sh\fR, \fBreplicate\-usb.sh\fR, and \fBedumintation.sh\fR when
+present),
 .IR ISO/ <name> .iso,
 and optional
-.IR extra\-packages.txt
+.IR extra\-packages\.txt
 or
-.IR base\-updates.tsv .
+.IR base\-updates\.tsv .
 .SH EXIT STATUS
 .TP
 .B 0
@@ -188,9 +240,9 @@ invalid, or a write/format/copy step failed.
 .B 2
 Refused because
 .B \-\-device
-or
+is missing,
 .B \-\-yes
-is missing, or invalid command\-line usage.
+is missing when standard input is not a TTY, or invalid command\-line usage.
 .SH EXAMPLES
 Identify the USB stick:
 .PP
@@ -222,6 +274,7 @@ Show help:
 scripts/write-usb.sh --help
 .fi
 .SH SEE ALSO
+.BR edumintation (1),
 .BR build\-iso (1),
 .BR refresh\-payload (1),
 .BR replicate\-usb (1),

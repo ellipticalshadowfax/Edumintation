@@ -70,22 +70,48 @@ locate_debconf_helpers() {
     return 1
 }
 
+# Escape a value for the debconf protocol with the "escape" capability
+# negotiated: backslash-escape whitespace and backslashes, and encode newline
+# as \n.  Without this the protocol split(' ') collapses runs of whitespace
+# in passwords/full names and strips leading/trailing spaces.
+debconf_escape_value() {
+    local s="${1-}" out="" i c
+    for (( i = 0; i < ${#s}; i++ )); do
+        c="${s:i:1}"
+        case "$c" in
+            '\') out+='\\' ;;
+            $'\n') out+='\n' ;;
+            ' '|$'\t'|$'\r'|$'\v'|$'\f') out+='\'"$c" ;;
+            *)
+                case "$c" in
+                    [[:space:]]) out+='\'"$c" ;;
+                    *) out+="$c" ;;
+                esac
+                ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
 # Set one value over the inherited d-i debconf channel (confmodule).  The
 # value is fed to the child over fd 5 so it never appears in any child's argv
 # (world-readable /proc/<pid>/cmdline), while the child's stdin stays free
 # for debconf's reply channel; fd 3 is already the request channel because
-# DEBCONF_REDIR is inherited set.
+# DEBCONF_REDIR is inherited set.  Negotiate the escape capability so embedded
+# whitespace is preserved instead of being split/rejoined by the protocol.
 set_debconf_channel() {
-    local key="$1" value="$2"
+    local key="$1" value="$2" escaped
+    escaped="$(debconf_escape_value "$value")"
     sh -c '
         . /usr/share/debconf/confmodule
+        db_capb escape
         _v=$(cat <&5)
         db_set "$1" "$_v"
-    ' sh "$key" 5< <(printf '%s' "$value") >>"$LOG" 2>&1
+    ' sh "$key" 5< <(printf '%s' "$escaped") >>"$LOG" 2>&1
 }
 
 set_debconf_pipe() {
-    local key="$1" value="$2" type="${3:-string}" reply code
+    local key="$1" value="$2" type="${3:-string}" reply code escaped last_line
     if [ -n "${DEBIAN_HAS_FRONTEND:-}" ] && [ -n "${DEBCONF_REDIR:-}" ]; then
         if set_debconf_channel "$key" "$value"; then
             sh -c '. /usr/share/debconf/confmodule; db_fset "$1" seen true' sh "$key" >>"$LOG" 2>&1 || true
@@ -96,8 +122,10 @@ set_debconf_pipe() {
     fi
     # No frontend in the environment (manual run): talk to the database
     # directly; this only works while no Ubiquity process holds the lock.
-    reply="$(printf 'SET %s %s\n' "$key" "$value" | debconf-communicate ubiquity 2>>"$LOG")"
-    code="${reply%% *}"
+    escaped="$(debconf_escape_value "$value")"
+    reply="$(printf 'CAPB escape\nSET %s %s\n' "$key" "$escaped" | debconf-communicate ubiquity 2>>"$LOG")"
+    last_line="$(printf '%s\n' "$reply" | tail -n 1)"
+    code="${last_line%% *}"
     if [ "${code:-}" != "0" ]; then
         if ! printf 'ubiquity %s %s %s\n' "$key" "$type" "$value" | debconf-set-selections 2>>"$LOG"; then
             log "ERROR: failed to set debconf key $key"
@@ -110,18 +138,23 @@ set_debconf_pipe() {
 
 set_debconf() {
     local key="$1" value="$2" type="${3:-string}" mode="${4:-}"
-    # Secret values must not appear in an argv (debconf-set runs as a child
-    # process and /proc/<pid>/cmdline is world-readable in the live session);
-    # mode "secret" feeds them to debconf-communicate over stdin instead.
+    # With a live d-i/Ubiquity debconf channel, always use the escaping channel:
+    # it keeps secrets out of argv and preserves whitespace for all values.
+    if [ -n "${DEBIAN_HAS_FRONTEND:-}" ] && [ -n "${DEBCONF_REDIR:-}" ]; then
+        if set_debconf_channel "$key" "$value"; then
+            sh -c '. /usr/share/debconf/confmodule; db_fset "$1" seen true' sh "$key" >>"$LOG" 2>&1 || true
+            return 0
+        fi
+        log "ERROR: failed to set debconf key $key over the installer channel"
+        return 1
+    fi
+    # No frontend in the environment: manual-run fallback.
     if [ "$mode" = "secret" ]; then
         set_debconf_pipe "$key" "$value" "$type"
         return $?
     fi
     if [ -n "$DEBCONF_SET" ]; then
         if "$DEBCONF_SET" "$key" "$value" >>"$LOG" 2>&1; then
-            if [ -n "${DEBIAN_HAS_FRONTEND:-}" ] && [ -n "${DEBCONF_REDIR:-}" ]; then
-                sh -c '. /usr/share/debconf/confmodule; db_fset "$1" seen true' sh "$key" >>"$LOG" 2>&1 || true
-            fi
             return 0
         fi
         log "debconf-set helper failed for $key"
@@ -254,16 +287,26 @@ DISK_BUSES=()
 DISK_MODELS=()
 DISK_STATES=()
 DISK_DETAILS=()
+DISK_SERIALS=()
+DISK_BYTES=()
+
+# Disk-size policy for Edumintation.  A working install needs roughly the
+# installer ISO (~3 GB) + offline payload (~2 GB) + working margin; below
+# 8 GiB we refuse, and 8-16 GiB earns a warning (16 GB+ recommended).
+MIN_DISK_BYTES=$((8 * 1024 * 1024 * 1024))
+RECOMMENDED_DISK_BYTES=$((16 * 1024 * 1024 * 1024))
 
 collect_disks() {
     local boot_disk="$1"
-    local _ dev size tran rm type rota model name
+    local _ dev size tran rm type rota model name serial bytes
     DISK_DEVS=()
     DISK_SIZES=()
     DISK_BUSES=()
     DISK_MODELS=()
     DISK_STATES=()
     DISK_DETAILS=()
+    DISK_SERIALS=()
+    DISK_BYTES=()
 
     # Parse lsblk key="value" output by splitting on double quotes.
     while IFS='"' read -r _ dev _ size _ tran _ rm _ type _ rota _ model _; do
@@ -278,23 +321,64 @@ collect_disks() {
             log "Excluding boot device: $dev"
             continue
         fi
+        name="${dev##*/}"
         case "$tran" in
             usb)
-                log "Excluding USB disk: $dev ($size)"
+                log "Excluding USB disk (lsblk transport): $dev ($size)"
                 continue
                 ;;
         esac
+        # lsblk's RM/TRAN fields can be missing for USB bridges; also check
+        # the sysfs topology and the kernel removable flag so the live USB is
+        # never offered as an internal install target.
+        local sysreal="" sysrem=""
+        if [ -e "/sys/block/$name" ]; then
+            sysreal="$(readlink -f "/sys/block/$name" 2>/dev/null || true)"
+            case "$sysreal" in
+                */usb[0-9]*/*)
+                    log "Excluding USB disk (sysfs path): $dev ($size)"
+                    continue
+                    ;;
+            esac
+            if [ -r "/sys/block/$name/removable" ]; then
+                sysrem="$(cat "/sys/block/$name/removable" 2>/dev/null || true)"
+                if [ "$sysrem" = "1" ]; then
+                    log "Excluding removable disk (sysfs): $dev ($size)"
+                    continue
+                fi
+            fi
+        fi
+        if [ "$tran" != "usb" ] && command -v udevadm >/dev/null 2>&1; then
+            local ubus=""
+            ubus="$(udevadm info --query=property --name="$dev" 2>/dev/null | sed -n 's/^ID_BUS=//p' | head -n 1 || true)"
+            if [ "$ubus" = "usb" ]; then
+                log "Excluding USB disk (udevadm): $dev ($size)"
+                continue
+            fi
+        fi
         case "$dev" in
             /dev/loop*|/dev/ram*|/dev/zram*|/dev/md*|/dev/dm-*|/dev/mapper/*)
                 continue
                 ;;
         esac
 
-        name="${dev##*/}"
         model="${model%\"}"
         model="$(trim "${model//_/ }")"
         [ -n "$model" ] || model="Unknown model"
         disk_contents_state "$dev"
+
+        # Serial/WWN helps tell identical disk models apart (when provided).
+        serial="$(lsblk -dno SERIAL "$dev" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+        if [ -z "$serial" ]; then
+            serial="$(lsblk -dno WWN "$dev" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+        fi
+        bytes="$(lsblk -dnbo SIZE "$dev" 2>/dev/null | head -n 1 | tr -dc '0-9' || true)"
+        if [ -z "$bytes" ]; then
+            bytes="$(blockdev --getsize64 "$dev" 2>/dev/null || true)"
+        fi
+        case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+        DISK_SERIALS+=("$serial")
+        DISK_BYTES+=("$bytes")
 
         DISK_DEVS+=("$dev")
         DISK_SIZES+=("$size")
@@ -302,7 +386,7 @@ collect_disks() {
         DISK_MODELS+=("$model")
         DISK_STATES+=("$DISK_STATE")
         DISK_DETAILS+=("$DISK_STATE_DETAIL")
-        log "Candidate disk: $dev size=$size bus=${tran:-internal} model=$model state=$DISK_STATE ($DISK_STATE_DETAIL)"
+        log "Candidate disk: $dev size=$size bytes=$bytes bus=${tran:-internal} model=$model serial=${serial:-none} state=$DISK_STATE ($DISK_STATE_DETAIL)"
     done < <(lsblk -dPpo NAME,SIZE,TRAN,RM,TYPE,ROTA,MODEL 2>/dev/null)
 }
 
@@ -326,25 +410,224 @@ disk_index() {
     return 1
 }
 
+# ---------------------------------------------------------------------------
+# zenity exit-status helpers
+#   zenity returns 0 on OK, 1 on Cancel/close and other codes on dialog
+#   failures.  Operator cancel and a broken dialog must not be conflated.
+# ---------------------------------------------------------------------------
+zenity_failure_abort() {
+    local rc="$1" what="$2"
+    log "ERROR: zenity failed during $what (rc=$rc)"
+    zenity --error --title "Dialog Error" --width 540 \
+        --text "The \"$what\" dialog could not be displayed (zenity exit code $rc).\n\nSetup stopped before any disk was modified.\nDetails: /tmp/preinstall.log (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
+    abort_install "zenity failed during $what (rc=$rc)"
+}
+
+show_validation_errors() {
+    local title="$1" e rc
+    shift
+    {
+        printf '<b>Please correct the following:</b>\n\n'
+        for e in "$@"; do
+            printf -- '- %s\n' "$(escape_pango "$e")"
+        done
+        printf '\nNothing has been written to disk yet.\n'
+        printf 'Details: /tmp/preinstall.log (console: Ctrl+Alt+F2).\n'
+    } > /tmp/preinstall-form-errors.txt || true
+    zenity --error --title "$title" --width 620 \
+        --text "$(cat /tmp/preinstall-form-errors.txt 2>/dev/null)" >/dev/null 2>&1
+    rc=$?
+    if [ "$rc" -gt 1 ]; then
+        log "ERROR: zenity validation error dialog failed (rc=$rc)"
+    fi
+}
+
+PROMPT_VALUE=""
+PROMPT_RC=0
+FORM_OUT=""
+FORM_RC=0
+FORM_SEP=$'\x1f'
+# While editing from the review screen (Go back), Cancel returns to the
+# review screen instead of aborting the whole installer.
+EDIT_CANCEL_OK=0
+EDIT_CANCELLED=0
+
+# Prompt a non-secret text field with the previous value prefilled.
+prompt_text_field() {
+    local title="$1" text="$2" prev="$3" out
+    out="$(zenity --entry --title "$title" --width 560 --text "$text" --entry-text "$prev")"
+    PROMPT_RC=$?
+    if [ "$PROMPT_RC" -eq 0 ]; then
+        PROMPT_VALUE="$out"
+        return 0
+    fi
+    if [ "$PROMPT_RC" -eq 1 ]; then
+        return 1
+    fi
+    log "ERROR: zenity --entry failed (rc=$PROMPT_RC) for '$title'"
+    return 2
+}
+
+# Prompt a secret field.  The value never appears in argv or the log.
+prompt_secret_field() {
+    local title="$1" text="$2" out
+    out="$(zenity --entry --hide-text --title "$title" --width 560 --text "$text")"
+    PROMPT_RC=$?
+    if [ "$PROMPT_RC" -eq 0 ]; then
+        PROMPT_VALUE="$out"
+        return 0
+    fi
+    if [ "$PROMPT_RC" -eq 1 ]; then
+        return 1
+    fi
+    log "ERROR: zenity secret entry failed (rc=$PROMPT_RC) for '$title'"
+    return 2
+}
+
+# Wrappers that retry real zenity failures (rc > 1) before aborting with a
+# specific message; operator Cancel (rc = 1) still aborts as a cancellation.
+require_text_field() {
+    local label="$1" prev="$2" title="$3" text="$4" attempt
+    for attempt in 1 2 3; do
+        [ "${EDIT_CANCELLED:-0}" -eq 1 ] && return 1
+        if prompt_text_field "$title" "$text" "$prev"; then
+            return 0
+        fi
+        if [ "$PROMPT_RC" -eq 1 ]; then
+            if [ "$EDIT_CANCEL_OK" -eq 1 ]; then
+                EDIT_CANCELLED=1
+                return 1
+            fi
+            cancel_install "Machine details cancelled at $label"
+        fi
+        log "Retrying text field dialog for $label after zenity failure (rc=$PROMPT_RC, attempt $attempt)"
+    done
+    zenity_failure_abort "$PROMPT_RC" "$label"
+}
+
+require_secret_field() {
+    local label="$1" title="$2" text="$3" attempt
+    for attempt in 1 2 3; do
+        [ "${EDIT_CANCELLED:-0}" -eq 1 ] && return 1
+        if prompt_secret_field "$title" "$text"; then
+            return 0
+        fi
+        if [ "$PROMPT_RC" -eq 1 ]; then
+            if [ "$EDIT_CANCEL_OK" -eq 1 ]; then
+                EDIT_CANCELLED=1
+                return 1
+            fi
+            cancel_install "Machine details cancelled at $label"
+        fi
+        log "Retrying secret entry dialog for $label after zenity failure (rc=$PROMPT_RC, attempt $attempt)"
+    done
+    zenity_failure_abort "$PROMPT_RC" "$label"
+}
+
+run_identity_form() {
+    local title="$1" text="$2" attempt out
+    shift 2
+    for attempt in 1 2 3; do
+        out="$(zenity --forms --title "$title" --width 560 --separator="$FORM_SEP" --text "$text" "$@")"
+        FORM_RC=$?
+        if [ "$FORM_RC" -eq 0 ]; then
+            FORM_OUT="$out"
+            return 0
+        fi
+        if [ "$FORM_RC" -eq 1 ]; then
+            cancel_install "Machine details form cancelled"
+        fi
+        log "ERROR: zenity --forms failed (rc=$FORM_RC) for '$title' (attempt $attempt)"
+    done
+    zenity_failure_abort "$FORM_RC" "$title"
+}
+
+# Decide whether disk index $1 is usable: refuse an unknown size or < 8 GiB,
+# warn (with confirmation) for 8-16 GiB.  Returns 0 to accept, 1 to return to
+# the disk chooser.
+check_disk_capacity() {
+    local idx="$1" bytes=0 size="" dev=""
+    local rc=0 attempt=0
+    bytes="${DISK_BYTES[$idx]:-0}"
+    size="${DISK_SIZES[$idx]:-}"
+    dev="${DISK_DEVS[$idx]:-}"
+
+    case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+    if [ "$bytes" -le 0 ]; then
+        log "Refusing disk $dev: could not determine its size"
+        zenity --error --title "Unknown Disk Size" --width 560 \
+            --text "<b>This disk's size could not be determined.</b>\\n\\nDevice: $(escape_pango "$dev")\\nReported size: $(escape_pango "${size:-unknown}")\\n\\nEdumintation will not erase a disk whose capacity it cannot verify. Please choose a different disk.\\n\\nDetails: /tmp/preinstall.log (console: Ctrl+Alt+F2)." >/dev/null 2>&1
+        rc=$?
+        if [ "$rc" -gt 1 ]; then
+            log "WARNING: zenity unknown-size dialog failed (rc=$rc)"
+        fi
+        return 1
+    fi
+    if [ "$bytes" -lt "$MIN_DISK_BYTES" ]; then
+        log "Refusing too-small disk $dev ($size, $bytes bytes < 8 GiB)"
+        zenity --error --title "Disk Too Small" --width 580 \
+            --text "<b>This disk is too small for Edumintation.</b>\n\nDevice: $(escape_pango "$dev")\nSize: $(escape_pango "$size")\n\nAt least 8 GiB is required (installer ISO ~3 GB + offline payload ~2 GB + working margin). 16 GB or larger is recommended.\n\nPlease choose a different disk." >/dev/null 2>&1
+        rc=$?
+        if [ "$rc" -gt 1 ]; then
+            log "WARNING: zenity too-small dialog failed (rc=$rc)"
+        fi
+        return 1
+    fi
+
+    if [ "$bytes" -gt 0 ] && [ "$bytes" -lt "$RECOMMENDED_DISK_BYTES" ]; then
+        log "Warning: disk $dev is $size ($bytes bytes, under 16 GiB recommended)"
+        while :; do
+            zenity --question --title "Disk Smaller Than Recommended" --width 620 --default-cancel \
+                --ok-label "Use This Disk" --cancel-label "Choose Another Disk" \
+                --text "<b>This disk is smaller than recommended.</b>\n\nDevice: $(escape_pango "$dev")\nSize: $(escape_pango "$size")\n\n16 GB or larger is recommended so the OS, offline payload and cloning copy fit comfortably. 8-16 GiB can work but leaves little free space.\n\nContinue with this disk?"
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+                log "Operator accepted undersized disk $dev ($size)"
+                return 0
+            fi
+            if [ "$rc" -eq 1 ]; then
+                log "Operator chose another disk after size warning"
+                return 1
+            fi
+            attempt=$((attempt + 1))
+            log "ERROR: zenity disk-size warning failed (rc=$rc, attempt $attempt)"
+            if [ "$attempt" -ge 3 ]; then
+                zenity_failure_abort "$rc" "disk size warning"
+            fi
+        done
+    fi
+    return 0
+}
+
 choose_disk() {
-    local selected idx rc
+    local selected idx rc attempt=0 serial_display
     local -a rows=()
     for i in "${!DISK_DEVS[@]}"; do
-        rows+=("${DISK_DEVS[$i]}" "${DISK_SIZES[$i]}" "${DISK_BUSES[$i]}" "${DISK_MODELS[$i]}" "$(disk_state_label "${DISK_STATES[$i]}")")
+        serial_display="${DISK_SERIALS[$i]:--}"
+        rows+=("${DISK_DEVS[$i]}" "${DISK_SIZES[$i]}" "${DISK_BUSES[$i]}" "${DISK_MODELS[$i]}" "$serial_display" "$(disk_state_label "${DISK_STATES[$i]}")")
     done
 
     while :; do
         selected="$(zenity --list \
             --title "Select Installation Disk" \
-            --width 760 --height 360 \
+            --width 940 --height 380 \
             --text "<big><b>Select the internal disk to <u>COMPLETELY ERASE</u> and install Linux Mint onto.</b></big>\n\nAll other disks will be left untouched. Disks marked 'Has data' are not empty -- all data and partitions on the selected disk will be destroyed." \
-            --column "Device" --column "Size" --column "Bus" --column "Model" --column "Contents" \
+            --column "Device" --column "Size" --column "Bus" --column "Model" --column "Serial/WWN" --column "Contents" \
             --print-column 1 \
             "${rows[@]}")"
         rc=$?
-        if [ "$rc" -ne 0 ]; then
+        if [ "$rc" -eq 1 ]; then
             cancel_install "Disk selection cancelled"
         fi
+        if [ "$rc" -ne 0 ]; then
+            attempt=$((attempt + 1))
+            log "ERROR: disk selection zenity failed (rc=$rc, attempt $attempt)"
+            if [ "$attempt" -ge 3 ]; then
+                zenity_failure_abort "$rc" "disk selection"
+            fi
+            continue
+        fi
+        attempt=0
         selected="$(trim "$selected")"
         if [ -z "$selected" ]; then
             zenity --error --title "No Disk Selected" --width 420 \
@@ -352,12 +635,16 @@ choose_disk() {
             continue
         fi
         if idx="$(disk_index "$selected")"; then
+            if ! check_disk_capacity "$idx"; then
+                continue
+            fi
             TARGET_DISK="$selected"
             TARGET_DISK_SIZE="${DISK_SIZES[$idx]}"
             TARGET_DISK_MODEL="${DISK_MODELS[$idx]}"
+            TARGET_DISK_SERIAL="${DISK_SERIALS[$idx]}"
             TARGET_DISK_STATE="${DISK_STATES[$idx]}"
             TARGET_DISK_DETAIL="${DISK_DETAILS[$idx]}"
-            log "Selected disk: $TARGET_DISK size=$TARGET_DISK_SIZE model=$TARGET_DISK_MODEL state=$TARGET_DISK_STATE ($TARGET_DISK_DETAIL)"
+            log "Selected disk: $TARGET_DISK size=$TARGET_DISK_SIZE model=$TARGET_DISK_MODEL serial=${TARGET_DISK_SERIAL:-none} state=$TARGET_DISK_STATE ($TARGET_DISK_DETAIL)"
             return 0
         fi
         log "Unexpected disk selection string: '$selected'"
@@ -367,17 +654,32 @@ choose_disk() {
 }
 
 confirm_erase() {
-    local extra msg
-    if [ "$TARGET_DISK_STATE" = "DIRTY" ]; then
+    local extra msg rc attempt=0 serial_line=""
+    if [ "${TARGET_DISK_STATE}" = "DIRTY" ]; then
         extra="\n\n<b>WARNING: This disk is NOT EMPTY.</b>\nDetected contents: $(escape_pango "$TARGET_DISK_DETAIL")\nAll partitions, filesystems and data on this disk will be destroyed."
     else
         extra="\n\nThe disk appears to be empty."
     fi
-    msg="<big><b>Are you sure you want to <u>COMPLETELY ERASE</u> this disk and install Linux Mint on it?</b></big>\n\nDevice: <b>$(escape_pango "$TARGET_DISK")</b>\nSize: $(escape_pango "$TARGET_DISK_SIZE")\nModel: $(escape_pango "$TARGET_DISK_MODEL")\nState: $(escape_pango "$(disk_state_label "$TARGET_DISK_STATE")")${extra}\n\nThis cannot be undone."
-    if ! zenity --question --title "Confirm Disk Erase" --width 640 --default-cancel \
-        --ok-label "Erase Disk and Install" --cancel-label "Cancel" --text "$msg"; then
-        cancel_install "Erase confirmation declined"
+    if [ -n "${TARGET_DISK_SERIAL:-}" ]; then
+        serial_line="\nSerial/WWN: $(escape_pango "$TARGET_DISK_SERIAL")"
     fi
+    msg="<big><b>Are you sure you want to <u>COMPLETELY ERASE</u> this disk and install Linux Mint on it?</b></big>\n\nDevice: <b>$(escape_pango "$TARGET_DISK")</b>\nSize: $(escape_pango "$TARGET_DISK_SIZE")\nModel: $(escape_pango "$TARGET_DISK_MODEL")${serial_line}\nState: $(escape_pango "$(disk_state_label "$TARGET_DISK_STATE")")${extra}\n\nThis cannot be undone."
+    while :; do
+        zenity --question --title "Confirm Disk Erase" --width 640 --default-cancel \
+            --ok-label "Erase Disk and Install" --cancel-label "Cancel" --text "$msg"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            break
+        fi
+        if [ "$rc" -eq 1 ]; then
+            cancel_install "Erase confirmation declined"
+        fi
+        attempt=$((attempt + 1))
+        log "ERROR: zenity erase confirmation failed (rc=$rc, attempt $attempt)"
+        if [ "$attempt" -ge 3 ]; then
+            zenity_failure_abort "$rc" "erase confirmation"
+        fi
+    done
     log "Erase confirmed for $TARGET_DISK"
 }
 
@@ -418,7 +720,11 @@ warn_missing_nic_drivers() {
     done <<< "$missing"
     escaped="$(escape_pango "$missing")"
     zenity --warning --title "Network Hardware Warning" --width 680 --ok-label "Continue" \
-        --text "<b>No kernel driver is bound to the following network device(s):</b>\n\n<tt>$escaped</tt>\n\nEthernet/Wi-Fi may not work after installation until a driver is available. You can continue the install; once the machine has network access, run <b>sudo /usr/local/bin/mint-driver-check.sh --install</b> to check for and install drivers/firmware." >/dev/null 2>&1 || true
+        --text "<b>No kernel driver is bound to the following network device(s):</b>\n\n<tt>$escaped</tt>\n\nEthernet/Wi-Fi may not work after installation until a driver is available. You can continue the install; once the machine has network access, run <b>sudo /usr/local/bin/mint-driver-check.sh --install</b> to check for and install drivers/firmware." >/dev/null 2>&1
+    local nic_rc=$?
+    if [ "$nic_rc" -gt 1 ]; then
+        log "WARNING: zenity NIC driver warning failed (rc=$nic_rc); continuing"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -458,39 +764,61 @@ valid_username() {
 }
 
 collect_identity() {
-    local sep=$'\x1f' out rc
+    local edit_mode="${1:-}"
     local hostname="" fullname="" username="" pw1="" pw2=""
     local second_username="" second_pw1="" second_pw2=""
     local -a errors=()
 
-    while :; do
-        out="$(zenity --forms --title "Machine Details" --width 540 --separator="$sep" \
-            --text "Enter this machine's details. Auto-login stays disabled.\nAdmin user: lowercase first, then a-z 0-9 - _ (max 32).\nHostname: letters, digits, dots, hyphens (1-63 chars).\nRestricted learner: separate login, no admin rights,\nread-only shared folder; username differs from admin,\nsame rules as admin username." \
+    EDIT_CANCELLED=0
+    if [ "$edit_mode" = "edit" ]; then EDIT_CANCEL_OK=1; else EDIT_CANCEL_OK=0; fi
+
+    # When returned from the review screen, keep the non-secret values and
+    # offer them prefilled; passwords always start blank.
+    if [ "$edit_mode" = "edit" ]; then
+        hostname="${TARGET_HOSTNAME:-}"
+        fullname="${TARGET_FULLNAME:-}"
+        username="${TARGET_USERNAME:-}"
+        second_username="${TARGET_SECOND_USERNAME:-}"
+        pw1=""; pw2=""; second_pw1=""; second_pw2=""
+    fi
+
+    # --- Stage 1: machine + admin account ---------------------------------
+    if [ "$edit_mode" != "edit" ]; then
+        run_identity_form "Machine Details - Admin Account" \
+            "<b>Machine and admin account</b>\n\nHostname: 1-63 letters, digits, dots, hyphens.\nAdmin user: lowercase first, then a-z 0-9 - _ (max 32).\nThe restricted learner account is entered next. Auto-login stays disabled." \
             --add-entry="Hostname" \
             --add-entry="Full name" \
             --add-entry="Admin username" \
             --add-password="Admin password" \
-            --add-password="Confirm admin password" \
-            --add-entry="Restricted learner username" \
-            --add-password="Restricted learner password" \
-            --add-password="Confirm restricted learner password")"
-        rc=$?
-        if [ "$rc" -ne 0 ]; then
-            cancel_install "Machine details form cancelled (rc=$rc)"
-        fi
-        IFS="$sep" read -r hostname fullname username pw1 pw2 second_username second_pw1 second_pw2 <<< "$out"
+            --add-password="Confirm admin password"
+        IFS="$FORM_SEP" read -r hostname fullname username pw1 pw2 <<< "$FORM_OUT"
         hostname="$(trim "${hostname:-}")"
         fullname="$(trim "${fullname:-}")"
         username="$(trim "${username:-}")"
         pw1="${pw1:-}"
         pw2="${pw2:-}"
-        second_username="$(trim "${second_username:-}")"
-        second_pw1="${second_pw1:-}"
-        second_pw2="${second_pw2:-}"
+    else
+        require_text_field "Hostname" "$hostname" "Edit Machine Details - Admin Account" "Hostname (letters, digits, dots, hyphens; 1-63 chars):"
+        hostname="$(trim "${PROMPT_VALUE:-}")"
+        require_text_field "Full name" "$fullname" "Edit Machine Details - Admin Account" "Admin full name:"
+        fullname="$(trim "${PROMPT_VALUE:-}")"
+        require_text_field "Admin username" "$username" "Edit Machine Details - Admin Account" "Admin username (lowercase letter first; then a-z 0-9 - _; max 32):"
+        username="$(trim "${PROMPT_VALUE:-}")"
+        require_secret_field "Admin password" "Edit Machine Details - Admin Account" "Enter admin password:"
+        pw1="${PROMPT_VALUE:-}"
+        require_secret_field "Confirm admin password" "Edit Machine Details - Admin Account" "Confirm admin password:"
+        pw2="${PROMPT_VALUE:-}"
+    fi
 
+    while :; do
+        if [ "${EDIT_CANCELLED:-0}" -eq 1 ]; then
+            EDIT_CANCELLED=0; EDIT_CANCEL_OK=0
+            log "Operator cancelled editing; returning to review screen"
+            return 0
+        fi
         errors=()
         if ! valid_hostname "$hostname"; then
-            errors+=("Hostname invalid. Use 1-63 letters, digits, dots or\nhyphens; no leading/trailing '-' or '.', no '..'.")
+            errors+=("Hostname invalid. Use 1-63 letters, digits, dots or hyphens; no leading/trailing '-' or '.', no '..'.")
         fi
         if [ -z "$fullname" ]; then
             errors+=("Full name must not be empty.")
@@ -498,7 +826,7 @@ collect_identity() {
             errors+=("Full name must not contain control characters.")
         fi
         if ! valid_username "$username"; then
-            errors+=("Admin username invalid. Start with a lowercase letter;\nthen a-z, 0-9, '-' or '_'; max 32; not a system name.")
+            errors+=("Admin username invalid. Start with a lowercase letter; then a-z, 0-9, '-' or '_'; max 32; not a system name.")
         fi
         if [ -z "$pw1" ]; then
             errors+=("Admin password must not be empty.")
@@ -507,8 +835,64 @@ collect_identity() {
         elif [ "$pw1" != "$pw2" ]; then
             errors+=("The two admin password entries do not match.")
         fi
+
+        if [ "${#errors[@]}" -eq 0 ]; then
+            break
+        fi
+        log "Admin identity validation failed (${#errors[@]} error(s)); re-prompting only invalid fields"
+        show_validation_errors "Invalid Machine Details" "${errors[@]}"
+
+        # Re-prompt only fields that failed validation; keep everything else.
+        if ! valid_hostname "$hostname"; then
+            require_text_field "Hostname" "$hostname" "Edit Hostname" "Hostname is invalid. Edit it (1-63 letters, digits, dots, hyphens; no leading/trailing '-' or '.', no '..'):"
+            hostname="$(trim "${PROMPT_VALUE:-}")"
+        fi
+        if [ -z "$fullname" ] || [[ "$fullname" =~ [[:cntrl:]] ]]; then
+            require_text_field "Full name" "$fullname" "Edit Full Name" "Full name is invalid or empty. Edit it:"
+            fullname="$(trim "${PROMPT_VALUE:-}")"
+        fi
+        if ! valid_username "$username"; then
+            require_text_field "Admin username" "$username" "Edit Admin Username" "Admin username is invalid. Edit it (lowercase letter first; then a-z 0-9 - _; max 32):"
+            username="$(trim "${PROMPT_VALUE:-}")"
+        fi
+        if [ -z "$pw1" ] || [[ "$pw1" == *$'\n'* ]] || [[ "$pw1" == *$'\r'* ]] || [ "$pw1" != "$pw2" ]; then
+            log "Admin password validation failed; clearing only password fields for re-entry"
+            require_secret_field "Admin password" "Edit Admin Password" "Admin password was empty, had a line break, or did not match. Enter admin password:"
+            pw1="${PROMPT_VALUE:-}"
+            require_secret_field "Confirm admin password" "Edit Admin Password" "Confirm admin password:"
+            pw2="${PROMPT_VALUE:-}"
+        fi
+    done
+
+    # --- Stage 2: restricted learner account -------------------------------
+    if [ "$edit_mode" != "edit" ]; then
+        run_identity_form "Machine Details - Restricted Learner" \
+            "<b>Restricted learner account</b>\n\nSeparate login from the admin account '$username': no admin rights, read-only shared folder. Username rules are the same as admin username." \
+            --add-entry="Restricted learner username" \
+            --add-password="Restricted learner password" \
+            --add-password="Confirm restricted learner password"
+        IFS="$FORM_SEP" read -r second_username second_pw1 second_pw2 <<< "$FORM_OUT"
+        second_username="$(trim "${second_username:-}")"
+        second_pw1="${second_pw1:-}"
+        second_pw2="${second_pw2:-}"
+    else
+        require_text_field "Restricted learner username" "$second_username" "Edit Machine Details - Restricted Learner" "Restricted learner username (lowercase letter first; then a-z 0-9 - _; max 32; must differ from admin '$username'):"
+        second_username="$(trim "${PROMPT_VALUE:-}")"
+        require_secret_field "Restricted learner password" "Edit Machine Details - Restricted Learner" "Enter restricted learner password:"
+        second_pw1="${PROMPT_VALUE:-}"
+        require_secret_field "Confirm restricted learner password" "Edit Machine Details - Restricted Learner" "Confirm restricted learner password:"
+        second_pw2="${PROMPT_VALUE:-}"
+    fi
+
+    while :; do
+        if [ "${EDIT_CANCELLED:-0}" -eq 1 ]; then
+            EDIT_CANCELLED=0; EDIT_CANCEL_OK=0
+            log "Operator cancelled editing; returning to review screen"
+            return 0
+        fi
+        errors=()
         if ! valid_username "$second_username"; then
-            errors+=("Restricted learner username invalid. Start with a\nlowercase letter; then a-z, 0-9, '-' or '_'; max 32;\nnot a system name.")
+            errors+=("Restricted learner username invalid. Start with a lowercase letter; then a-z, 0-9, '-' or '_'; max 32; not a system name.")
         elif [ "$second_username" = "$username" ]; then
             errors+=("Restricted learner username must differ from the admin username.")
         fi
@@ -523,20 +907,25 @@ collect_identity() {
         if [ "${#errors[@]}" -eq 0 ]; then
             break
         fi
-        log "Identity form validation failed (${#errors[@]} error(s)); re-prompting"
-        {
-            printf '<b>Please correct the following:</b>\n\n'
-            for e in "${errors[@]}"; do
-                printf -- '- %s\n' "$(escape_pango "$e")"
-            done
-            printf '\nNothing has been written to disk yet.\n'
-            printf 'Details: /tmp/preinstall.log (console: Ctrl+Alt+F2).\n'
-        } > /tmp/preinstall-form-errors.txt
-        zenity --error --title "Invalid Machine Details" --width 620 \
-            --text "$(cat /tmp/preinstall-form-errors.txt)" >/dev/null 2>&1 || true
+        log "Restricted learner identity validation failed (${#errors[@]} error(s)); re-prompting only invalid fields"
+        show_validation_errors "Invalid Restricted Learner Details" "${errors[@]}"
+
+        if ! valid_username "$second_username" || [ "$second_username" = "$username" ]; then
+            require_text_field "Restricted learner username" "$second_username" "Edit Restricted Learner Username" "Restricted learner username is invalid or equals the admin username. Edit it (must differ from '$username'):"
+            second_username="$(trim "${PROMPT_VALUE:-}")"
+        fi
+        if [ -z "$second_pw1" ] || [[ "$second_pw1" == *$'\n'* ]] || [[ "$second_pw1" == *$'\r'* ]] || [ "$second_pw1" != "$second_pw2" ]; then
+            log "Restricted learner password validation failed; clearing only password fields for re-entry"
+            require_secret_field "Restricted learner password" "Edit Restricted Learner Password" "Restricted learner password was empty, had a line break, or did not match. Enter restricted learner password:"
+            second_pw1="${PROMPT_VALUE:-}"
+            require_secret_field "Confirm restricted learner password" "Edit Restricted Learner Password" "Confirm restricted learner password:"
+            second_pw2="${PROMPT_VALUE:-}"
+        fi
     done
 
     rm -f /tmp/preinstall-form-errors.txt
+    EDIT_CANCEL_OK=0
+    EDIT_CANCELLED=0
     TARGET_HOSTNAME="$hostname"
     TARGET_FULLNAME="$fullname"
     TARGET_USERNAME="$username"
@@ -545,8 +934,37 @@ collect_identity() {
     TARGET_SECOND_USERNAME="$second_username"
     TARGET_SECOND_SECRET1="$second_pw1"
     TARGET_SECOND_SECRET2="$second_pw2"
+    pw1=""; pw2=""; second_pw1=""; second_pw2=""
     log "Identity collected: hostname=$TARGET_HOSTNAME username=$TARGET_USERNAME"
     log "Restricted learner identity collected: username=$TARGET_SECOND_USERNAME"
+}
+
+# Final human review before any disk is touched.  Returns 0 to start the
+# install, 1 when the operator chose Go back.
+review_identity() {
+    local msg rc attempt=0 serial_line=""
+    if [ -n "${TARGET_DISK_SERIAL:-}" ]; then
+        serial_line="\n<b>Disk serial/WWN:</b> $(escape_pango "$TARGET_DISK_SERIAL")"
+    fi
+    msg="<big><b>Review installation settings</b></big>\n\n<b>Target disk:</b> $(escape_pango "$TARGET_DISK")\n<b>Model:</b> $(escape_pango "$TARGET_DISK_MODEL")\n<b>Size:</b> $(escape_pango "$TARGET_DISK_SIZE")${serial_line}\n\n<b>Hostname:</b> $(escape_pango "$TARGET_HOSTNAME")\n<b>Full name:</b> $(escape_pango "$TARGET_FULLNAME")\n<b>Admin username:</b> $(escape_pango "$TARGET_USERNAME")\n<b>Restricted learner username:</b> $(escape_pango "$TARGET_SECOND_USERNAME")\n\n<b>Nothing has been written to disk yet.</b>\nStart install will erase the selected disk and begin installation.\nGo back lets you edit the details above (passwords must be re-entered)."
+    while :; do
+        zenity --question --title "Review Installation Settings" --width 680 --default-cancel \
+            --ok-label "Start install" --cancel-label "Go back" --text "$msg"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            log "Operator chose Start install from review screen"
+            return 0
+        fi
+        if [ "$rc" -eq 1 ]; then
+            log "Operator chose Go back from review screen"
+            return 1
+        fi
+        attempt=$((attempt + 1))
+        log "ERROR: zenity review screen failed (rc=$rc, attempt $attempt)"
+        if [ "$attempt" -ge 3 ]; then
+            zenity_failure_abort "$rc" "review screen"
+        fi
+    done
 }
 
 # Write the restricted learner's username and password (two lines) to a
@@ -569,14 +987,14 @@ write_second_user_file() {
 }
 
 write_debconf_values() {
-    local failed=0 got_disk got_boot got_user got_host
+    local failed=0 got_disk got_boot got_user got_host got_fullname
     local got_sec1 got_sec2 sec_key
     set_debconf partman-auto/disk "$TARGET_DISK" string || failed=1
     set_debconf grub-installer/bootdev "$TARGET_DISK" string || failed=1
     set_debconf passwd/user-fullname "$TARGET_FULLNAME" string || failed=1
     set_debconf passwd/username "$TARGET_USERNAME" string || failed=1
-    set_debconf passwd/user-password "$TARGET_SECRET1" string secret || failed=1
-    set_debconf passwd/user-password-again "$TARGET_SECRET2" string secret || failed=1
+    set_debconf passwd/user-password "$TARGET_SECRET1" password secret || failed=1
+    set_debconf passwd/user-password-again "$TARGET_SECRET2" password secret || failed=1
     set_debconf user-setup/allow-password-weak true boolean || failed=1
     set_debconf user-setup/allow-password-empty false boolean || failed=1
     set_debconf passwd/auto-login false boolean || failed=1
@@ -588,9 +1006,14 @@ write_debconf_values() {
     got_boot="$(get_debconf grub-installer/bootdev || true)"
     got_user="$(get_debconf passwd/username || true)"
     got_host="$(get_debconf netcfg/get_hostname || true)"
+    got_fullname="$(get_debconf passwd/user-fullname || true)"
     if [ "$got_disk" != "$TARGET_DISK" ] || [ "$got_boot" != "$TARGET_DISK" ] || \
        [ "$got_user" != "$TARGET_USERNAME" ] || [ "$got_host" != "$TARGET_HOSTNAME" ]; then
         log "debconf verification failed: disk='$got_disk' bootdev='$got_boot' user='$got_user' host='$got_host'"
+        return 1
+    fi
+    if [ "$got_fullname" != "$TARGET_FULLNAME" ]; then
+        log "debconf verification failed: passwd/user-fullname value mismatch"
         return 1
     fi
 
@@ -643,7 +1066,19 @@ main() {
     choose_disk
     confirm_erase
     warn_missing_nic_drivers
-    collect_identity
+    local identity_edited=0
+    while :; do
+        if [ "$identity_edited" -eq 1 ]; then
+            collect_identity edit
+        else
+            collect_identity
+            identity_edited=1
+        fi
+        if review_identity; then
+            break
+        fi
+        log "Operator returned from review to edit machine details"
+    done
 
     if ! write_second_user_file; then
         zenity --error --title "Failed to Save Restricted Learner" --width 520 \

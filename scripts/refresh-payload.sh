@@ -9,7 +9,9 @@
 #   - Downloads the latest stable FreeCAD x86_64 AppImage, the pinned
 #     PrusaSlicer 2.8.1 official AppImage and the Calibre x86_64 tarball into
 #     payload/apps/, with README files recording URL/version/sha256.
-#   - Unpacks the Verdad AppImage zip into payload/apps/verdad/.
+#   - Stages the Verdad AppImage (no release zip required) into
+#     payload/apps/verdad/ with a README recording file/sha256/source and
+#     install destinations.
 #   - Mirrors ~/.sword into payload/files/.sword/ when present.
 #   - Creates payload/shared/ and mirrors staging/shared/ into it when present
 #     (existing payload/shared/ contents are preserved when staging/shared is
@@ -27,7 +29,11 @@
 # Options:
 #   --deb PATH      Add a local .deb to payload/debs and pull its missing deps.
 #                   May be given more than once.
-#   --skip-apps     Skip FreeCAD/Calibre/Verdad downloads (APT repo only).
+#   --payload DIR   Write the payload to DIR (alias for PAYLOAD_DIR=DIR).
+#   --skip-apps     Skip FreeCAD/PrusaSlicer/Calibre/Verdad downloads (APT repo
+#                   only). WARNING: provisioning requires all four app payloads
+#                   and will fail at install time unless payload/apps already
+#                   contains them.
 #   --skip-files    Skip copying ~/.sword.
 #   --update-base   Download newer repo versions of the ISO base packages into
 #                   payload/debs/ and record them in payload/base-updates.tsv.
@@ -39,13 +45,20 @@
 #   -h, --help      Show this help.
 #
 # Environment overrides:
-#   CONFIG_FILE=...  Package list file (default: <repo>/config/packages.list)
-#   PAYLOAD_DIR=...  Payload output directory (default: <repo>/payload)
-#   SCRATCH_DIR=...  Scratch/cache directory (default: ~/.cache/mint-autoinstall)
-#   APT_STATE=...    Throwaway APT state directory (default: $SCRATCH_DIR/mint-payload-apt)
-#   SWORD_SRC=...    SWORD data source directory (default: ~/.sword)
-#   VERDAD_ZIP=...   Verdad AppImage zip (default: <repo>/assets/verdad-linux-x86_64.zip)
-#   ISO=...          Installer ISO for --update-base (default: <repo>/out/linuxmint-22.3-autoinstall.iso)
+#   CONFIG_FILE=...      Package list file (default: <repo>/config/packages.list)
+#   PAYLOAD_DIR=...      Payload output directory (default: <repo>/payload)
+#   SCRATCH_DIR=...      Scratch/cache directory (default: ~/.cache/mint-autoinstall)
+#   APT_STATE=...        Throwaway APT state directory (default: $SCRATCH_DIR/mint-payload-apt)
+#   SWORD_SRC=...        SWORD data source directory (default: ~/.sword; when run
+#                        as root/sudo this is root's home unless set explicitly)
+#   VERDAD_APPIMAGE=...  Verdad AppImage file path (must exist). When unset, the
+#                        script looks for verdad-*-Linux-x86_64.AppImage in:
+#                        assets/, staging/appimage/verdad/, then payload/apps/verdad/
+#   ISO=...              Installer ISO for --update-base
+#                        (default: <repo>/out/linuxmint-22.3-autoinstall.iso)
+#
+# If no Verdad AppImage is found the script fails before any APT work: place
+# verdad-VERSION-Linux-x86_64.AppImage in assets/ or set VERDAD_APPIMAGE.
 #
 set -euo pipefail
 
@@ -53,16 +66,10 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 CONFIG_FILE="${CONFIG_FILE:-$PROJECT_DIR/config/packages.list}"
 PAYLOAD_DIR="${PAYLOAD_DIR:-$PROJECT_DIR/payload}"
-DEBS_DIR="$PAYLOAD_DIR/debs"
-APPS_DIR="$PAYLOAD_DIR/apps"
-FILES_DIR="$PAYLOAD_DIR/files"
 SCRATCH_DIR="${SCRATCH_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/mint-autoinstall}"
 APT_STATE="${APT_STATE:-$SCRATCH_DIR/mint-payload-apt}"
-SWORD_SRC="${SWORD_SRC:-$HOME/.sword}"
-VERDAD_ZIP="${VERDAD_ZIP:-$PROJECT_DIR/assets/verdad-linux-x86_64.zip}"
+VERDAD_APPIMAGE="${VERDAD_APPIMAGE:-}"
 ISO_FILE="${ISO:-$PROJECT_DIR/out/linuxmint-22.3-autoinstall.iso}"
-SHARED_DIR="$PAYLOAD_DIR/shared"
-WORK_DIR="$SCRATCH_DIR/refresh-work"
 
 FREECAD_API="https://api.github.com/repos/FreeCAD/FreeCAD/releases/latest"
 PRUSA_API="https://api.github.com/repos/prusa3d/PrusaSlicer/releases/tags/version_2.8.1"
@@ -114,6 +121,21 @@ while (($#)); do
       EXTRA_DEBS+=("$deb_arg")
       shift
       ;;
+    --payload)
+      if [[ $# -lt 2 ]] || [[ -z "$2" ]] || [[ "$2" == -* ]]; then
+        die_usage "--payload requires a directory"
+      fi
+      PAYLOAD_DIR="$2"
+      shift 2
+      ;;
+    --payload=*)
+      payload_arg="${1#--payload=}"
+      if [[ -z "$payload_arg" ]] || [[ "$payload_arg" == -* ]]; then
+        die_usage "--payload requires a directory"
+      fi
+      PAYLOAD_DIR="$payload_arg"
+      shift
+      ;;
     --skip-apps)
       SKIP_APPS=1
       shift
@@ -159,22 +181,124 @@ while (($#)); do
   esac
 done
 
-command -v apt-get >/dev/null || die "apt-get not found"
-command -v dpkg-scanpackages >/dev/null || die "dpkg-scanpackages not found (dpkg-dev)"
-command -v dpkg-deb >/dev/null || die "dpkg-deb not found"
+# Derived paths (after --payload / --help parsing).
+DEBS_DIR="$PAYLOAD_DIR/debs"
+APPS_DIR="$PAYLOAD_DIR/apps"
+FILES_DIR="$PAYLOAD_DIR/files"
+SHARED_DIR="$PAYLOAD_DIR/shared"
+WORK_DIR="$SCRATCH_DIR/refresh-work"
+PAYLOAD_MARKER=".edumintation-payload"
+
+# Refuse dangerous --payload targets before creating or deleting anything.
+# An existing non-empty directory must carry our marker (the checkout's own
+# payload/ is trusted); new/empty directories get the marker written.
+validate_payload_dir() {
+    local pd_real home_real project_real project_payload_real trusted_project=0
+    [[ -n "$PAYLOAD_DIR" ]] || die "payload directory path is empty"
+    pd_real="$(realpath -m -- "$PAYLOAD_DIR" 2>/dev/null || printf '%s' "$PAYLOAD_DIR")"
+    [[ "$pd_real" != "/" ]] || die "refusing --payload / (choose a dedicated payload directory)"
+    home_real="$(realpath -m -- "${HOME:-}" 2>/dev/null || true)"
+    if [[ -n "$home_real" && "$pd_real" == "$home_real" ]]; then
+        die "refusing --payload $PAYLOAD_DIR: that is your home directory (choose a dedicated payload directory)"
+    fi
+    project_real="$(realpath -m -- "$PROJECT_DIR" 2>/dev/null || true)"
+    project_payload_real=""
+    if [[ -n "$project_real" ]]; then
+        project_payload_real="$project_real/payload"
+        if [[ "$pd_real" == "$project_payload_real" ]]; then trusted_project=1; fi
+        case "$project_real/" in
+            "$pd_real"/*) die "refusing --payload $PAYLOAD_DIR: it contains this repository ($project_real)" ;;
+        esac
+    fi
+    if [[ -e "$PAYLOAD_DIR" && ! -d "$PAYLOAD_DIR" ]]; then
+        die "--payload path exists and is not a directory: $PAYLOAD_DIR"
+    fi
+    if [[ -d "$PAYLOAD_DIR" ]] && [[ -n "$(find "$PAYLOAD_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)" ]]; then
+        if [[ "$trusted_project" -eq 0 && ! -f "$PAYLOAD_DIR/$PAYLOAD_MARKER" ]]; then
+            die "refusing to use non-empty $PAYLOAD_DIR as payload: missing marker $PAYLOAD_MARKER (choose an empty/new directory, or add the marker after verifying the directory is a payload)"
+        fi
+    fi
+    mkdir -p -- "$PAYLOAD_DIR" || die "could not create payload directory $PAYLOAD_DIR"
+    if [[ "$trusted_project" -eq 0 && ! -f "$PAYLOAD_DIR/$PAYLOAD_MARKER" ]]; then
+        printf 'Edumintation payload marker: refresh-payload.sh refuses non-empty directories without it.\n' \
+            > "$PAYLOAD_DIR/$PAYLOAD_MARKER" \
+            || die "could not write payload marker $PAYLOAD_DIR/$PAYLOAD_MARKER"
+    fi
+}
+validate_payload_dir
+if [[ -n "${SWORD_SRC:-}" ]]; then
+  SWORD_SRC_SET=1
+else
+  SWORD_SRC="$HOME/.sword"
+  SWORD_SRC_SET=0
+fi
+
+if [[ "$(id -u)" -eq 0 ]] && [[ "$SWORD_SRC_SET" -eq 0 ]]; then
+  warn "running as root/sudo: default SWORD_SRC is $SWORD_SRC (root's home), not your user's ~/.sword; set SWORD_SRC=/path/to/user/.sword to copy that user's SWORD modules"
+fi
+
+command -v apt-get >/dev/null || die "apt-get not found (install: sudo apt-get install apt)"
+command -v dpkg-scanpackages >/dev/null || die "dpkg-scanpackages not found (install: sudo apt-get install dpkg-dev)"
+command -v dpkg-deb >/dev/null || die "dpkg-deb not found (install: sudo apt-get install dpkg)"
+command -v gzip >/dev/null || die "gzip not found (install: sudo apt-get install gzip)"
 if ((SKIP_APPS == 0)); then
-  command -v curl >/dev/null || die "curl not found"
-  command -v python3 >/dev/null || die "python3 not found"
-  command -v unzip >/dev/null || die "unzip not found"
+  command -v curl >/dev/null || die "curl not found (install: sudo apt-get install curl)"
+  command -v python3 >/dev/null || die "python3 not found (install: sudo apt-get install python3)"
 fi
 if ((SKIP_FILES == 0)); then
-  command -v rsync >/dev/null || die "rsync not found"
+  command -v rsync >/dev/null || die "rsync not found (install: sudo apt-get install rsync)"
 fi
 [[ -f "$CONFIG_FILE" ]] || die "config file not found: $CONFIG_FILE"
 if ((UPDATE_BASE == 1)); then
-  command -v xorriso >/dev/null || die "--update-base requires xorriso"
-  command -v dpkg >/dev/null || die "--update-base requires dpkg"
+  command -v xorriso >/dev/null || die "--update-base requires xorriso (install: sudo apt-get install xorriso)"
+  command -v dpkg >/dev/null || die "--update-base requires dpkg (install: sudo apt-get install dpkg)"
   [[ -f "$ISO_FILE" ]] || die "--update-base: ISO not found: $ISO_FILE (use --iso PATH or ISO=...)"
+fi
+
+# ---------------------------------------------------------------------------
+# 0a. Preflight: resolve the Verdad AppImage before any APT/payload work.
+# ---------------------------------------------------------------------------
+ASSETS_DIR="$PROJECT_DIR/assets"
+STAGING_VERDAD_DIR="$PROJECT_DIR/staging/appimage/verdad"
+PAYLOAD_VERDAD_DIR="$APPS_DIR/verdad"
+VERDAD_SRC=""
+VERDAD_SRC_SOURCE=""
+
+resolve_verdad_appimage() {
+  if [[ -n "$VERDAD_APPIMAGE" ]]; then
+    [[ -f "$VERDAD_APPIMAGE" ]] \
+      || die "VERDAD_APPIMAGE is set but is not a regular file: $VERDAD_APPIMAGE (place verdad-VERSION-Linux-x86_64.AppImage in assets/ or point VERDAD_APPIMAGE at an existing AppImage)"
+    [[ -s "$VERDAD_APPIMAGE" ]] || die "VERDAD_APPIMAGE is empty: $VERDAD_APPIMAGE"
+    VERDAD_SRC="$VERDAD_APPIMAGE"
+    VERDAD_SRC_SOURCE="VERDAD_APPIMAGE=$VERDAD_APPIMAGE"
+    return 0
+  fi
+  local dir candidate
+  local candidates=()
+  for dir in "$ASSETS_DIR" "$STAGING_VERDAD_DIR" "$PAYLOAD_VERDAD_DIR"; do
+    candidates=()
+    if [[ -d "$dir" ]]; then
+      while IFS= read -r candidate; do
+        [[ -n "$candidate" ]] && candidates+=("$candidate")
+      done < <(find -L "$dir" -maxdepth 1 -type f -name 'verdad-*-Linux-x86_64.AppImage' -print 2>/dev/null | LC_ALL=C sort)
+    fi
+    if (( ${#candidates[@]} > 0 )); then
+      if (( ${#candidates[@]} > 1 )); then
+        warn "multiple Verdad AppImages found in $dir; using ${candidates[0]} (set VERDAD_APPIMAGE to choose explicitly)"
+      fi
+      VERDAD_SRC="${candidates[0]}"
+      VERDAD_SRC_SOURCE="$dir/$(basename -- "${candidates[0]}")"
+      return 0
+    fi
+  done
+  die "Verdad AppImage not found (checked VERDAD_APPIMAGE, $ASSETS_DIR/verdad-*-Linux-x86_64.AppImage, $STAGING_VERDAD_DIR/verdad-*-Linux-x86_64.AppImage, and $PAYLOAD_VERDAD_DIR/verdad-*-Linux-x86_64.AppImage). Place verdad-VERSION-Linux-x86_64.AppImage in assets/ or set VERDAD_APPIMAGE=/path/to/verdad-VERSION-Linux-x86_64.AppImage, then re-run (no release zip is needed)."
+}
+
+if ((SKIP_APPS == 0)); then
+  resolve_verdad_appimage
+  log "Verdad AppImage source: $VERDAD_SRC_SOURCE"
+else
+  warn "--skip-apps: skipping FreeCAD/PrusaSlicer/Calibre/Verdad staging; provisioning requires those app payloads and will fail unless payload/apps already contains them"
 fi
 
 mkdir -p "$DEBS_DIR" "$APPS_DIR" "$FILES_DIR" "$SHARED_DIR" "$SCRATCH_DIR" "$WORK_DIR"
@@ -774,47 +898,61 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# 9. Verdad AppImage zip.
+# 9. Verdad AppImage staging.
 # ---------------------------------------------------------------------------
 fetch_verdad() {
-  local dir="$APPS_DIR/verdad" unpack="$WORK_DIR/verdad-zip"
-  [[ -f "$VERDAD_ZIP" ]] || die "Verdad zip not found: $VERDAD_ZIP (set VERDAD_ZIP=/path/to/verdad-linux-x86_64.zip or place it in assets/)"
-  rm -rf -- "$unpack"
-  mkdir -p "$dir" "$unpack"
-  unzip -o -q "$VERDAD_ZIP" -d "$unpack" \
-    || die "failed to unzip $VERDAD_ZIP (corrupt archive?)"
+  local dir="$APPS_DIR/verdad"
+  local src="${VERDAD_SRC:-}"
+  [[ -n "$src" && -f "$src" ]] \
+    || die "Verdad AppImage source not available: ${src:-<unresolved>} (place verdad-VERSION-Linux-x86_64.AppImage in assets/ or set VERDAD_APPIMAGE)"
+  mkdir -p "$dir"
 
-  local appimage
-  appimage="$(find "$unpack" -maxdepth 1 -type f -name 'verdad-*-Linux-x86_64.AppImage' | sort | head -n 1)"
-  [[ -n "$appimage" ]] || die "expected a verdad-*-Linux-x86_64.AppImage inside $VERDAD_ZIP"
+  local base dest
+  base="$(basename -- "$src")"
+  dest="$dir/$base"
+  if [[ "$src" -ef "$dest" ]]; then
+    log "Verdad AppImage already in payload: $base"
+  else
+    cp -f -- "$src" "$dest" \
+      || die "failed to copy Verdad AppImage $src into $dir"
+  fi
 
   # Remove older Verdad AppImages so the stick holds only the current one.
   local f
-  for f in "$dir"/verdad-*-Linux-x86_64.AppImage; do
+  for f in "$dir"/verdad-*.AppImage; do
     [[ -e "$f" ]] || continue
-    [[ "$(basename -- "$f")" == "$(basename -- "$appimage")" ]] || rm -f -- "$f"
+    if [[ "$(basename -- "$f")" != "$base" ]]; then
+      rm -f -- "$f" || die "failed to remove older Verdad AppImage: $f"
+      log "removed older Verdad AppImage: $(basename -- "$f")"
+    fi
   done
-  cp -f -- "$appimage" "$dir/" \
-    || die "failed to copy $appimage into $dir"
 
-  local ver zip_sha app_sha
-  ver="$(basename -- "$appimage" | sed -n 's/^verdad-\([^-]*\)-Linux-x86_64\.AppImage$/\1/p')"
-  zip_sha="$(sha256_of "$VERDAD_ZIP")"
-  app_sha="$(sha256_of "$dir/$(basename -- "$appimage")")"
+  local ver sha size source_label
+  ver="$(printf '%s' "$base" | sed -n 's/^verdad-\([^-]*\)-Linux-x86_64\.AppImage$/\1/p')"
+  [[ -n "$ver" ]] || ver="unknown"
+  sha="$(sha256_of "$dest")"
+  size="$(stat -c %s -- "$dest")"
+  source_label="${VERDAD_SRC_SOURCE:-$src}"
   cat > "$dir/README" <<EOF
-Verdad $ver (Linux x86_64 AppImage) — unpacked by scripts/refresh-payload.sh
-Source zip: $(basename -- "$VERDAD_ZIP")
-Source zip SHA256: $zip_sha
-AppImage: $(basename -- "$appimage")
-AppImage SHA256: $app_sha
+Verdad $ver (Linux x86_64 AppImage) — staged by scripts/refresh-payload.sh
+File: $base
+Version: $ver
+Source: $source_label
+Size: $size bytes
+SHA256: $sha
+Install destinations (preseed/provision.sh):
+  - AppImage          -> /opt/verdad/verdad.AppImage
+  - launcher wrapper  -> /usr/local/bin/verdad
+  - desktop entry     -> /usr/share/applications/verdad.desktop
+  - icon              -> /usr/share/icons/hicolor/... (or apps/verdad/verdad.png)
 
 Notes:
-  - Self-contained AppImage (bundles SWORD and its ICU libraries); provisioning
-    copies it to /opt/verdad/verdad.AppImage and installs /usr/local/bin/verdad
-    plus a .desktop entry.
-  - User SWORD data (optional) comes from MINT_DATA/files/.sword -> /home/<user>/.sword.
+  - Self-contained AppImage (no release zip is required or unpacked).
+  - SWORD modules are shared separately: MINT_DATA/files/.sword (or
+    shared/.sword) is moved to /srv/shared/.sword and symlinked as ~/.sword
+    for both accounts; Verdad per-user data stays under ~/.config/verdad.
 EOF
-  log "Verdad $ver staged: $(basename -- "$appimage") ($app_sha)"
+  log "Verdad $ver staged: $base ($size bytes, sha256 $sha, source $source_label)"
 }
 
 # ---------------------------------------------------------------------------
