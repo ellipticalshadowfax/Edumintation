@@ -3,7 +3,9 @@
 An offline-installable, education-focused Linux Mint 22.3 Cinnamon desktop built from one USB stick. A remastered Mint ISO installs unattended on UEFI or BIOS machines, completely offline, and provisions a ready-to-use learning workstation at first boot.
 
 *(firstly, something not generated with AI)*
+
 I realize that making ready-to-use PC's for families with little or no Internet access is a niche. Projects like Edubuntu already exist, and there's no real shortage of education focused OS. Yet, it seems these are either focused on institutional deployments, Internet connectivity, or shall I say "competent" users. This projects focuses on none of those. Instead, it creates machines ready for offline use, and offline replication. No need for extra media, or Internet to re-download the core application set. One stick, a few brief steps, and you have a ready-to-use system that has basic user permissions and isolation from first boot. It is intended to be ran completely offline. It is intended for use by non-computer savy individuals. (If it falls short on that point, open an issue and let me know. I am computer savy, so sometimes I miss stuff.) There's a basic program set: it's not made to be the-last-OS-you'll-use, but a solid base that fulfills most needs. 
+
 *(now back to the AI slop....)*
 
 A finished machine has:
