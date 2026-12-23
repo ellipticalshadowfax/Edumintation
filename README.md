@@ -170,8 +170,6 @@ The two checksums must match, and `MINT_DATA` should contain:
 
 ## How it works
 
-## What it does
-
 1. Boots a remastered Linux Mint 22.3 ISO (stock squashfs, kernel and initrd untouched; only boot entries and `/preseed` are added) into Ubiquity's automatic mode.
 2. Runs a read-only `MINT_DATA` preflight before any disk is touched (payload index, required app payloads, `ISO/*.iso`), then shows a safety dialog listing internal disks with device, size, bus, model, serial/WWN and empty-vs-has-data state. The installer USB is excluded. Unknown-size and <8 GiB disks are refused; 8–16 GiB disks warn (offline provisioning/cloning need more, 16 GB+ recommended) and require explicit confirmation; the selected disk always needs an explicit erase confirmation. A non-blocking warning appears if an Ethernet/Wi-Fi adapter has no kernel driver bound.
 3. Collects machine and account details in two zenity forms — hostname, full name, admin username/password (twice), then restricted learner username/password (twice) — followed by a final review screen showing the target disk, hostname, full name and both usernames with **Start install** / **Go back**. No auto-login.
