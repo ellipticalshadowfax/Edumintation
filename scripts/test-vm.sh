@@ -11,6 +11,9 @@
 # Destructive actions (--fresh and clean) print what will be deleted and prompt
 # before deleting; non-interactive runs require --yes.
 set -euo pipefail
+# Keep the work directory, VM disks/logs and QMP/HMP Unix sockets private to
+# the invoking user (QEMU sockets inherit this umask).
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -44,6 +47,42 @@ HMP_SOCK=""
 
 die() { echo "test-vm: ERROR: $*" >&2; exit 1; }
 info() { echo "test-vm: $*"; }
+
+# WORK/run.env is plain KEY=value lines with percent-escaped values.  It is
+# parsed with shell builtins only (never sourced or eval'd).
+runenv_encode() {
+    local s="$1"
+    s="${s//%/%25}"
+    s="${s//$'\n'/%0A}"
+    s="${s//$'\r'/%0D}"
+    printf '%s' "$s"
+}
+
+runenv_decode() {
+    local s="$1"
+    s="${s//%0A/$'\n'}"
+    s="${s//%0D/$'\r'}"
+    s="${s//%25/%}"
+    printf '%s' "$s"
+}
+
+runenv_get() {
+    local file="$1" key="$2" line k v
+    [ -r "$file" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            *=*)
+                k="${line%%=*}"
+                if [ "$k" = "$key" ]; then
+                    v="${line#*=}"
+                    runenv_decode "$v"
+                    return 0
+                fi
+                ;;
+        esac
+    done < "$file"
+    return 1
+}
 
 usage() {
     local work_default="$WORK"
@@ -767,6 +806,7 @@ action_start() {
         fi
     fi
     mkdir -p "$WORK"
+    chmod 700 "$WORK" || die "failed to set private permissions on work directory: $WORK"
 
     # For boot-installed, validate the existing disk before creating anything.
     if [ "$BOOT_INSTALLED" -eq 1 ]; then
@@ -847,7 +887,12 @@ action_start() {
 
     printf '%q ' qemu-system-x86_64 "${qemu_args[@]}" > "$WORK/qemu.cmd"
     printf '\n' >> "$WORK/qemu.cmd"
-    printf 'ACTION=%q\nMODE=%q\nISO=%q\nWORK=%q\n' start "$MODE" "$ISO" "$WORK" > "$WORK/run.env"
+    {
+        printf 'ACTION=%s\n' "$(runenv_encode start)"
+        printf 'MODE=%s\n' "$(runenv_encode "$MODE")"
+        printf 'ISO=%s\n' "$(runenv_encode "$ISO")"
+        printf 'WORK=%s\n' "$(runenv_encode "$WORK")"
+    } > "$WORK/run.env"
 
     info "Starting QEMU ($MODE, accel=$accel, RAM=${MEM}M, cpus=$SMP)"
     rm -f "$WORK/qemu.pid" "$QMP_SOCK" "$HMP_SOCK"
@@ -883,6 +928,12 @@ action_start() {
         echo "--- qemu.log ---" >&2
         cat "$WORK/qemu.log" >&2 || true
         die "QEMU failed to become ready (pidfile/monitor sockets did not appear)"
+    fi
+    if ! chmod 700 "$QMP_SOCK" "$HMP_SOCK" 2>/dev/null; then
+        cleanup_started_vm
+        STARTED_PID=""
+        trap - INT TERM
+        die "could not restrict QMP/HMP monitor socket permissions to 0700"
     fi
     STARTED_PID=""
     trap - INT TERM
@@ -940,8 +991,9 @@ action_status() {
     local pid iso="${ISO:-unknown}"
     if [ -f "$WORK/run.env" ]; then
         local saved_iso=""
-        saved_iso="$(. "$WORK/run.env" >/dev/null 2>&1 && printf '%s' "${ISO:-}")" || saved_iso=""
-        [ -n "$saved_iso" ] && iso="$saved_iso"
+        if saved_iso="$(runenv_get "$WORK/run.env" ISO)"; then
+            if [ -n "$saved_iso" ]; then iso="$saved_iso"; fi
+        fi
     fi
     if pid="$(vm_pid)"; then
         echo "running pid=$pid work=$WORK iso=$iso"

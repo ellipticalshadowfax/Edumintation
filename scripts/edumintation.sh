@@ -2,18 +2,20 @@
 # Edumintation — unified terminal UI entry point for the Mint 22.3 autoinstaller.
 #
 # Usage:
-#   scripts/edumintation.sh              Interactive TUI (whiptail, else dialog,
-#                                        else plain numbered prompts)
-#   scripts/edumintation.sh --no-tui     Plain numbered-prompt menu (TTY optional)
+#   sudo scripts/edumintation.sh         Interactive TUI (root required; whiptail,
+#                                        else dialog, else plain numbered prompts)
+#   sudo scripts/edumintation.sh --no-tui Plain numbered-prompt menu (root required)
 #   scripts/edumintation.sh status       Plain status dashboard (exit 0)
 #   scripts/edumintation.sh doctor       Preflight report [OK]/[WARN]/[FAIL]
 #                                        (exit 0 if no failures, else 1)
 #   scripts/edumintation.sh --help       Show this help and exit
 #
-# Run as your normal user. Do NOT sudo the TUI: it calls sudo only for the
-# write-usb.sh and replicate-usb.sh steps, after leaving whiptail/dialog so the
-# password prompt works on the terminal. Long actions are tee'd to
-# ~/.cache/edumintation/logs/ and finish with a summary and a pause.
+# Run the interactive TUI as root (e.g. sudo scripts/edumintation.sh): Clone
+# reads the root-owned /var/lib/edumintation retained artifact and write-usb.sh /
+# replicate-usb.sh require root. Non-interactive helpers (status, doctor) also
+# work as a normal user. Long actions are tee'd to the log dir (root's
+# /root/.cache/edumintation/logs when run as root; ~/.cache/edumintation/logs
+# as a normal user) and finish with a summary and a pause.
 #
 # The script only drives the existing scripts/*.sh tools; it never partitions,
 # erases, or starts a VM without an explicit interactive selection and
@@ -26,18 +28,47 @@ PROJECT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 DEFAULT_ISO="$PROJECT_DIR/out/linuxmint-22.3-autoinstall.iso"
 DEFAULT_PAYLOAD="$PROJECT_DIR/payload"
 DEFAULT_STOCK_ISO="$PROJECT_DIR/linuxmint-22.3-cinnamon-64bit.iso"
-CONFIG_FILE="${EDUMINTATION_CONFIG:-$HOME/.config/edumintation.conf}"
-LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/edumintation/logs"
+euid="$(id -u)"
+
+# Default state paths: when running as root, derive the home directory from
+# root's passwd entry (/root) instead of inherited HOME, so `sudo -E` or
+# env_keep HOME cannot make root create root-owned files in (or follow
+# symlinks inside) the invoking user's home. Explicit CONFIG_FILE,
+# EDUMINTATION_CONFIG, LOG_DIR, XDG_CACHE_HOME, or SCRATCH env overrides are
+# honored as given.
+default_home() {
+  local home=""
+  if [[ "$euid" -eq 0 ]]; then
+    home="$(getent passwd 0 2>/dev/null | awk -F: '{print $6; exit}' || true)"
+    if [[ -z "$home" ]]; then
+      home="$(awk -F: '$3==0 {print $6; exit}' /etc/passwd 2>/dev/null || true)"
+    fi
+    [[ -n "$home" ]] || home="/root"
+  else
+    home="${HOME:-}"
+    if [[ -z "$home" ]]; then
+      home="$(getent passwd "$euid" 2>/dev/null | awk -F: '{print $6; exit}' || true)"
+      if [[ -z "$home" ]]; then
+        home="$(awk -F: -v u="$euid" '$3==u {print $6; exit}' /etc/passwd 2>/dev/null || true)"
+      fi
+    fi
+  fi
+  printf '%s' "$home"
+}
+DEFAULT_HOME="$(default_home)"
+DEFAULT_CACHE="${XDG_CACHE_HOME:-$DEFAULT_HOME/.cache}"
+CONFIG_FILE="${CONFIG_FILE:-${EDUMINTATION_CONFIG:-$DEFAULT_HOME/.config/edumintation.conf}}"
+LOG_DIR="${LOG_DIR:-$DEFAULT_CACHE/edumintation/logs}"
 RETAINED_DIR="/var/lib/edumintation"
-SCRATCH="${SCRATCH:-${XDG_CACHE_HOME:-$HOME/.cache}/mint-autoinstall/scratch}"
+SCRATCH="${SCRATCH:-$DEFAULT_CACHE/mint-autoinstall/scratch}"
 SIZE_MARGIN=$(( 128 * 1024 * 1024 ))
 REQUIRED_APPS=(verdad freecad prusaslicer calibre)
-STATUS_TOOLS=(whiptail dialog xorriso python3 curl unzip dpkg-scanpackages rsync
+STATUS_TOOLS=(whiptail dialog xorriso python3 curl dpkg-scanpackages rsync
               sfdisk mkfs.vfat mcopy qemu-system-x86_64 qemu-img convert sudo gzip)
 
 # tool:package pairs for doctor install hints.
 REQUIRED_TOOLS=(
-  "xorriso:xorriso" "python3:python3" "curl:curl" "unzip:unzip"
+  "xorriso:xorriso" "python3:python3" "curl:curl"
   "dpkg-scanpackages:dpkg-dev" "dpkg-deb:dpkg" "dpkg-query:dpkg" "gzip:gzip"
   "rsync:rsync" "sfdisk:util-linux" "lsblk:util-linux" "blockdev:util-linux"
   "findmnt:util-linux" "mkfs.vfat:dosfstools" "mcopy:mtools" "mmd:mtools"
@@ -92,6 +123,7 @@ PICKED_DEVICE=""; PICKED_SIZE="0"; PICKED_MODEL=""; PICKED_SERIAL=""; PICKED_TRA
 REVALIDATE_REASON=""
 
 declare -a TMP_FILES=()
+NEW_TMP_PATH=""
 trap 'cleanup_temp' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -108,11 +140,15 @@ cleanup_temp() {
   exit "$rc"
 }
 
+# Create a temp file and register it in the parent shell's TMP_FILES.
+# Sets NEW_TMP_PATH; callers must not run this in a command substitution or
+# both the registration and the path would be lost with the subshell.
 new_tmp() {
   local label="${1:-tmp}" f
   f="$(mktemp "${TMPDIR:-/tmp}/edumintation-${label}.XXXXXX")" || return 1
   TMP_FILES+=("$f")
-  printf '%s\n' "$f"
+  NEW_TMP_PATH="$f"
+  return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -322,8 +358,9 @@ ui_menu() {
     if (( h < 10 )); then h=10; fi
     if (( listh > h - 6 )); then listh=$(( h - 6 )); fi
     if (( listh < 1 )); then listh=1; fi
-    local out rc=0
-    out="$(new_tmp menu)" || return 1
+    local out="" rc=0
+    new_tmp menu || return 1
+    out="$NEW_TMP_PATH"
     "$TUI_PICKER" --title "$title" --output-fd 3 --menu "$text" "$h" "$TUI_W" "$listh" \
       "$@" 3>"$out" 1>/dev/tty 2>/dev/tty || rc=$?
     if [[ "$rc" -ne 0 ]]; then return 1; fi
@@ -370,8 +407,9 @@ ui_checklist() {
     if (( h < 10 )); then h=10; fi
     if (( listh > h - 6 )); then listh=$(( h - 6 )); fi
     if (( listh < 1 )); then listh=1; fi
-    local out rc=0 line
-    out="$(new_tmp checklist)" || return 1
+    local out="" rc=0 line
+    new_tmp checklist || return 1
+    out="$NEW_TMP_PATH"
     "$TUI_PICKER" --title "$title" --output-fd 3 --separate-output --checklist \
       "$text" "$h" "$TUI_W" "$listh" "$@" 3>"$out" 1>/dev/tty 2>/dev/tty || rc=$?
     if [[ "$rc" -ne 0 ]]; then return 1; fi
@@ -444,8 +482,9 @@ ui_radiolist() {
     if (( h < 10 )); then h=10; fi
     if (( listh > h - 6 )); then listh=$(( h - 6 )); fi
     if (( listh < 1 )); then listh=1; fi
-    local out rc=0
-    out="$(new_tmp radiolist)" || return 1
+    local out="" rc=0
+    new_tmp radiolist || return 1
+    out="$NEW_TMP_PATH"
     "$TUI_PICKER" --title "$title" --output-fd 3 --radiolist \
       "$text" "$h" "$TUI_W" "$listh" "$@" 3>"$out" 1>/dev/tty 2>/dev/tty || rc=$?
     if [[ "$rc" -ne 0 ]]; then return 1; fi
@@ -483,8 +522,9 @@ ui_inputbox() {
   TUI_RESULT=""
   if [[ "$TUI_AVAILABLE" -eq 1 ]]; then
     compute_dims
-    local out rc=0 h=12
-    out="$(new_tmp input)" || return 1
+    local out="" rc=0 h=12
+    new_tmp input || return 1
+    out="$NEW_TMP_PATH"
     "$TUI_PICKER" --title "$title" --output-fd 3 --inputbox "$text" "$h" "$TUI_W" \
       "$def" 3>"$out" 1>/dev/tty 2>/dev/tty || rc=$?
     if [[ "$rc" -ne 0 ]]; then return 1; fi
@@ -826,14 +866,14 @@ run_doctor() {
 
   # Preseed files.
   local pf missing_p=0
-  for pf in mint.seed preinstall.sh provision.sh mint-driver-check.sh; do
+  for pf in mint.seed preinstall.sh provision.sh success.sh mint-driver-check.sh; do
     if [[ ! -f "$PRESEED_USED/$pf" ]]; then
       missing_p=$((missing_p + 1))
       doc_fail "preseed file missing: $PRESEED_USED/$pf; fix: restore it from git or set PRESEED_DIR"
     fi
   done
   if (( missing_p == 0 )); then
-    doc_ok "preseed files present in $PRESEED_USED (mint.seed, preinstall.sh, provision.sh, mint-driver-check.sh)"
+    doc_ok "preseed files present in $PRESEED_USED (mint.seed, preinstall.sh, provision.sh, success.sh, mint-driver-check.sh)"
   fi
 
   # Built ISO and preseed freshness.
@@ -1375,7 +1415,7 @@ Build the ISO, or uncheck update-base."
     return 0
   fi
 
-  local -a cmd=("$SCRIPT_DIR/refresh-payload.sh")
+  local -a cmd=("$SCRIPT_DIR/refresh-payload.sh" --payload "$PAYLOAD_USED")
   if (( skip_apps == 1 )); then cmd+=(--skip-apps); fi
   if (( skip_files == 1 )); then cmd+=(--skip-files); fi
   if (( update_base == 1 )); then cmd+=(--update-base --iso "$BUILT_ISO_PATH"); fi
@@ -1410,6 +1450,28 @@ Check the log for a missing Verdad AppImage (place verdad-VERSION-Linux-x86_64.A
   fi
   pause_return
   return 0
+}
+
+# Mirror write-usb.sh's stale-artifact detection exactly (same PRESEED_DIR
+# resolution: PRESEED_DIR/PRESEED_USED, default <repo>/preseed), so the TUI
+# only passes --yes when write-usb will find nothing stale to confirm.
+# Fills STALE_WRITE_ARTIFACTS; returns 0 when at least one artifact is stale.
+STALE_WRITE_ARTIFACTS=()
+stale_write_artifacts() {
+  STALE_WRITE_ARTIFACTS=()
+  local iso="$1" payload="$2" f
+  local preseed="${PRESEED_DIR:-${PRESEED_USED:-$PROJECT_DIR/preseed}}"
+  if [[ -f "$iso" && -d "$preseed" ]]; then
+    while IFS= read -r f; do
+      if [[ -n "$f" ]]; then STALE_WRITE_ARTIFACTS+=("preseed file newer than ISO: $f"); fi
+    done < <(find "$preseed" -type f -newer "$iso" -print 2>/dev/null | LC_ALL=C sort)
+  fi
+  if [[ -f "$PROJECT_DIR/config/packages.list" \
+      && -f "$payload/debs/Packages.gz" \
+      && "$PROJECT_DIR/config/packages.list" -nt "$payload/debs/Packages.gz" ]]; then
+    STALE_WRITE_ARTIFACTS+=("config/packages.list is newer than $payload/debs/Packages.gz (run scripts/refresh-payload.sh)")
+  fi
+  (( ${#STALE_WRITE_ARTIFACTS[@]} > 0 ))
 }
 
 action_write_usb() {
@@ -1468,7 +1530,25 @@ Aborted. Re-plug the stick and re-select the disk."
     return 0
   fi
 
-  local -a args=(--device "$dev" --yes)
+  local -a args=(--device "$dev")
+  local preseed="${PRESEED_DIR:-${PRESEED_USED:-$PROJECT_DIR/preseed}}"
+  if stale_write_artifacts "$iso" "$payload"; then
+    local stale_msg="Stale build artifacts detected before writing:
+"
+    local stale_item
+    for stale_item in "${STALE_WRITE_ARTIFACTS[@]}"; do
+      stale_msg+="  - $stale_item
+"
+    done
+    stale_msg+="
+write-usb.sh re-checks the same preseed ($preseed) and payload artifacts; without --yes it will warn about these stale artifacts and require confirmation before writing (or refuse if stdin is not a TTY). Rebuild the ISO/payload first to use fresh artifacts."
+    ui_msgbox "Write USB — stale build artifacts" "$stale_msg"
+    # Do not pass --yes: write-usb.sh must not silently bypass its stale gate.
+  else
+    # The TUI already confirmed the exact device; skip write-usb.sh's own erase
+    # prompts only when there are no stale artifacts to confirm.
+    args+=(--yes)
+  fi
   local iso_canon payload_canon default_iso_canon default_payload_canon
   iso_canon="$(realpath -m -- "$iso" 2>/dev/null || printf '%s' "$iso")"
   payload_canon="$(realpath -m -- "$payload" 2>/dev/null || printf '%s' "$payload")"
@@ -1478,8 +1558,9 @@ Aborted. Re-plug the stick and re-select the disk."
   if [[ "$payload_canon" != "$default_payload_canon" ]]; then args+=(--payload "$payload"); fi
 
   local rc=0
-  # sudo runs here, after leaving whiptail/dialog, so its password prompt works.
-  if run_logged "write-usb" sudo "$SCRIPT_DIR/write-usb.sh" "${args[@]}"; then
+  local -a write_cmd=(env PRESEED_DIR="$preseed" "$SCRIPT_DIR/write-usb.sh" "${args[@]}")
+  if [[ "$(id -u)" -ne 0 ]]; then write_cmd=(sudo "${write_cmd[@]}"); fi
+  if run_logged "write-usb" "${write_cmd[@]}"; then
     ui_msgbox "Write USB" "Done: stick written on $dev.
 
 Log: $LAST_LOG
@@ -1502,8 +1583,9 @@ action_sync_stick() {
   mount="$(find_mint_data_mount || true)"
   local -a dry_cmd=("$SCRIPT_DIR/sync-to-stick.sh" --dry-run)
   if [[ -n "$mount" ]]; then dry_cmd+=(--mount "$mount"); fi
-  local out rc=0
-  out="$(new_tmp sync-dryrun)" || return 0
+  local out="" rc=0
+  new_tmp sync-dryrun || return 0
+  out="$NEW_TMP_PATH"
   "${dry_cmd[@]}" >"$out" 2>&1 || rc=$?
   ui_textbox_file "Sync changes — dry-run" "$out"
   if (( rc != 0 )); then
@@ -1520,7 +1602,7 @@ Mount tip: udisksctl mount -b /dev/disk/by-label/MINT_DATA"
 MINT_DATA: $target_desc
 Staging:   $STAGING_USED
 
-Existing files on the stick may be overwritten or deleted (see dry-run). No ISO reflash; runs as your user (no sudo)."; then
+Existing files on the stick may be overwritten or deleted (see dry-run). No ISO reflash; runs sync-to-stick.sh directly (no extra sudo)."; then
     return 0
   fi
   local -a cmd=("$SCRIPT_DIR/sync-to-stick.sh" --yes)
@@ -1609,8 +1691,9 @@ Log: $LAST_LOG"
         pause_return
         ;;
       status)
-        local out
-        out="$(new_tmp vm-status)" || continue
+        local out=""
+        new_tmp vm-status || continue
+        out="$NEW_TMP_PATH"
         {
           printf '=== BIOS ===\n'
           "$SCRIPT_DIR/test-vm.sh" status --mode bios 2>&1 || true
@@ -1754,8 +1837,9 @@ Aborted."
     # tee pipeline breaks that, so run this mode directly on the terminal.
     run_fn=run_tty
   fi
-  # sudo after leaving whiptail/dialog so the password prompt works on the terminal.
-  if "$run_fn" "clone-setup" sudo "$script" "${args[@]}"; then
+  local -a clone_cmd=("$script" "${args[@]}")
+  if [[ "$(id -u)" -ne 0 ]]; then clone_cmd=(sudo "${clone_cmd[@]}"); fi
+  if "$run_fn" "clone-setup" "${clone_cmd[@]}"; then
     ui_msgbox "Clone this machine" "Clone finished on $dev.
 
 Log: $LAST_LOG"
@@ -1769,8 +1853,9 @@ Log: $LAST_LOG"
 }
 
 action_doctor() {
-  local out rc=0
-  out="$(new_tmp doctor)" || return 0
+  local out="" rc=0
+  new_tmp doctor || return 0
+  out="$NEW_TMP_PATH"
   run_doctor > "$out" 2>&1 || rc=$?
   ui_textbox_file "Doctor / preflight" "$out"
   pause_return
@@ -1786,7 +1871,7 @@ menu_pairs() {
     "build" "Build remastered ISO — remaster stock Mint 22.3 ISO with preseed/"
     "fetch" "Fetch offline payload — download APT repo, apps, files (~1.7 GB)"
     "write" "Write USB stick — DESTRUCTIVE: erase a whole USB disk, write ISO + MINT_DATA"
-    "sync" "Sync changes to stick — copy staging/ changes into mounted MINT_DATA (no root)"
+    "sync" "Sync changes to stick — copy staging/ changes into mounted MINT_DATA (no extra sudo)"
     "vm" "Test in VM (QEMU/KVM) — start/stop BIOS/UEFI VM, status, screenshot, clean"
   )
   if clone_script_available_quiet; then
@@ -1868,8 +1953,8 @@ Usage: $(basename -- "$0") [command]
 Unified terminal UI for the Edumintation Linux Mint 22.3 autoinstaller.
 
 Commands:
-  (none)          Interactive TUI (whiptail, else dialog, else plain menu)
-  --no-tui        Plain numbered-prompt menus (TTY optional; --no-tui forces)
+  (none)          Interactive TUI (requires root; whiptail, else dialog, else plain menu)
+  --no-tui        Plain numbered-prompt menus (requires root; TTY optional)
   status          Plain-text status dashboard, non-interactive (exit 0)
   doctor          Preflight report with [OK]/[WARN]/[FAIL] lines
                   (exit 0 if no failures, else 1)
@@ -1881,24 +1966,35 @@ Interactive actions:
   Fetch offline payload    Guided --skip-apps/--skip-files/--update-base flags
                            and optional extra packages; runs refresh-payload.sh
   Write USB stick          Safe whole-USB disk picker + two-step erase
-                           confirmation; sudo scripts/write-usb.sh --device ... --yes
-  Sync changes to stick    Shows sync-to-stick.sh --dry-run, confirms, runs as user
+                           confirmation; write-usb.sh --device ... (--yes only
+                           when there is no stale ISO/payload warning)
+  Sync changes to stick    Shows sync-to-stick.sh --dry-run, confirms, runs directly
   Test in VM (QEMU/KVM)    start bios/uefi fresh/existing, status, screenshot,
                            stop, clean (confirmed); calls scripts/test-vm.sh
   Clone this machine       Only if /var/lib/edumintation is present (tools
                            replicator or repo developer mode); safe disk picker,
-                           interactive or --all-packages mode; sudo replicator
+                           interactive or --all-packages mode; replicate-usb.sh
   Doctor / preflight       Same report as the doctor subcommand
   Quit                     Exit
 
-Run as a normal user, NOT as root/sudo. The script spawns sudo only for
-write-usb.sh and replicate-usb.sh after leaving whiptail/dialog so the password
-prompt works on the terminal. Long actions are logged under:
+The interactive TUI must run as root (e.g. sudo scripts/edumintation.sh); it
+reads the root-owned /var/lib/edumintation artifact for Clone and runs
+write-usb.sh / replicate-usb.sh directly. Non-interactive status and doctor
+helpers also work as your normal user. Default state paths use the passwd home
+of the effective user (root's /root when run as root, even if HOME was
+preserved by sudo -E or env_keep); as a normal user your HOME is used.
+Long actions are logged under:
   $LOG_DIR
+Config file:
+  $CONFIG_FILE
 Stock ISO detection order: env STOCK_ISO, $CONFIG_FILE, repo root
   $DEFAULT_STOCK_ISO
-Env overrides: STOCK_ISO, PRESEED_DIR, OUT_ISO, PAYLOAD_DIR/PAYLOAD, STAGING,
-               VERDAD_APPIMAGE (passed through to refresh-payload.sh), TMPDIR.
+Env overrides: STOCK_ISO, CONFIG_FILE, EDUMINTATION_CONFIG, LOG_DIR,
+               XDG_CACHE_HOME, SCRATCH, PRESEED_DIR, OUT_ISO,
+               PAYLOAD_DIR/PAYLOAD, STAGING, VERDAD_APPIMAGE (passed through to
+               refresh-payload.sh), TMPDIR, EDUMINTATION_USB_LOCK_DIR (passed
+               to write-usb.sh/sync-to-stick.sh), EDUMINTATION_USB_LOCK
+               (legacy lock alias).
 EOF
 }
 
@@ -1931,9 +2027,14 @@ main() {
       exit "$rc"
       ;;
     interactive)
-      if [[ "$(id -u)" -eq 0 ]]; then
-        err "do not run the interactive UI as root/sudo."
-        printf 'Run it as your normal user; it invokes sudo only for Write USB stick and Clone this machine.\n' >&2
+      if [[ "$(id -u)" -ne 0 ]]; then
+        err "the interactive TUI requires root (Clone reads /var/lib/edumintation; Write USB/Clone need root); re-run with sudo."
+        local -a hint=(sudo "$0")
+        if (( NO_TUI == 1 )); then hint+=(--no-tui); fi
+        printf 'Run:' >&2
+        printf ' %q' "${hint[@]}" >&2
+        printf '\n' >&2
+        printf 'Non-interactive helpers (status, doctor) still work without root.\n' >&2
         exit 1
       fi
       resolve_paths

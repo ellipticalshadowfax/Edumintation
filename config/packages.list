@@ -3,7 +3,7 @@
 # Consumed ONLY by scripts/refresh-payload.sh to fetch the offline payload
 # .debs into payload/debs/. It is NOT read by the installer or provisioner at
 # boot: preseed/provision.sh has a hardcoded PKGS=(...) array that MUST be kept
-# in sync with the package names below (45 entries).
+# in sync with the package names below (48 entries).
 #
 # Syntax contract:
 #   - One or more package names per line (whitespace-separated).
@@ -28,6 +28,9 @@ goldendict-ng
 goldendict-wordnet         # WordNet data for GoldenDict-ng
 wordnet                    # WordNet lexical database + CLI (wn, wordnet)
 gimp
+solidcraft                 # parametric 3D CAD (SolidCraft apt repo)
+poppler-utils              # PDF tools; keeps the poppler shared-version set upgradable together
+libpoppler-cpp0t64         # poppler C++ API (version-locked to libpoppler134)
 network-manager-openvpn
 network-manager-openvpn-gnome
 recoll
@@ -72,9 +75,10 @@ geoclue-2.0               # geo provider for Qt6 Positioning (CoMaps maps/naviga
 # host. All are marked [trusted=yes] so no keyrings are needed. Pinning for
 # jammy is set by scripts/refresh-payload.sh (jammy only supplies packages not
 # available in noble).
-deb [trusted=yes arch=amd64] http://archive.ubuntu.com/ubuntu noble main universe
-deb [trusted=yes arch=amd64] http://archive.ubuntu.com/ubuntu noble-updates main universe
+deb [trusted=yes arch=amd64] https://archive.ubuntu.com/ubuntu noble main universe
+deb [trusted=yes arch=amd64] https://archive.ubuntu.com/ubuntu noble-updates main universe
 deb [trusted=yes arch=amd64] https://ppa.launchpadcontent.net/inkscape.dev/stable/ubuntu noble main
 deb [trusted=yes arch=amd64] https://ppa.launchpadcontent.net/libreoffice/ppa/ubuntu noble main
 deb [trusted=yes arch=amd64] https://ppa.launchpadcontent.net/mjasnik/ppa/ubuntu noble main
-deb [trusted=yes arch=amd64] http://archive.ubuntu.com/ubuntu jammy main universe
+deb [trusted=yes arch=amd64] https://apt.solidcraft.io stable main
+deb [trusted=yes arch=amd64] https://archive.ubuntu.com/ubuntu jammy main universe

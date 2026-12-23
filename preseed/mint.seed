@@ -61,5 +61,16 @@ d-i netcfg/get_domain string
 # auto-reboot is disabled; provision.sh shows a completion prompt telling the
 # operator to remove the USB stick and only then reboots explicitly on success.
 # Failure/stop paths never reboot.
-ubiquity ubiquity/success_command string /cdrom/preseed/provision.sh
+#
+# Ubiquity ignores the exit status of success_command (frontend/base.py
+# run_success_cmd calls execute_root without checking its result), so a
+# crashing/stopped provision.sh would otherwise return to the "installation
+# complete" screen.  The wrapper in /preseed/success.sh tracks the exit code
+# and, on any non-zero result, writes a failure marker, logs to the console/
+# journal, shows a zenity error (when a display is available), and stays live
+# in a sleep loop so Ubiquity cannot present success or reboot.
+# Keep success_command short: a long quoted command string in this seed value
+# is truncated by the debconf seed parser (at backslash escapes), which makes
+# Ubiquity's `sh -c` fail with "Unterminated quoted string".
+ubiquity ubiquity/success_command string /cdrom/preseed/success.sh
 ubiquity ubiquity/reboot boolean false

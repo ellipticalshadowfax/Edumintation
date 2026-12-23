@@ -1,4 +1,4 @@
-.TH REFRESH-PAYLOAD 1 "2026-12-18" "Edumintation" "Mint Autoinstaller Manual"
+.TH REFRESH-PAYLOAD 1 "2026-12-21" "Edumintation" "Mint Autoinstaller Manual"
 .SH NAME
 refresh\-payload.sh \- build the offline MINT_DATA payload (local APT repo, apps, files)
 .SH SYNOPSIS
@@ -15,7 +15,19 @@ resolves and downloads the full APT dependency closure for the packages in
 .I config/packages.list
 (plus any extra packages or dropped
 .IR .deb " files) into " payload/debs/
-using a throwaway, root\-less APT state on the build host;
+using a throwaway, root\-less APT state on the build host. Build\-host APT
+sources are HTTPS (still marked
+.BR trusted=yes );
+.IR Packages.gz
+and
+.I .deb
+copies are installed atomically via same\-directory temporary files and
+.BR mv ;
+existing payload debs are verified against APT checksum metadata
+(SHA256/SHA512/MD5) or byte\-compared with the APT cache before reuse, and a
+mismatch is replaced. An
+.B apt\-cache policy
+failure aborts instead of writing an empty update list;
 .IP \(bu 2
 regenerates
 .I payload/debs/Packages.gz
@@ -30,8 +42,10 @@ with README files recording URL, version and sha256;
 stages the Verdad Linux x86_64 AppImage into
 .I payload/apps/verdad/
 (removing older Verdad AppImages) and writes a README recording file, version,
-source, size, sha256 and install destinations. No release zip is required and
-no zip/unzip tool is used;
+source, size, sha256 and install destinations. The source must be a non\-empty
+regular file with ELF magic (\fI7f454c46\fR), is validated before
+hashing/README, and is copied atomically. No release zip is required and no
+zip/unzip tool is used;
 .IP \(bu 2
 mirrors
 .I ~/.sword
@@ -58,17 +72,23 @@ extracts the ISO's
 resolves newer repository candidates in the throwaway APT state, downloads them
 plus dependencies into
 .IR payload/debs/ ,
-drops superseded copies, and writes
+writes
 .I payload/base\-updates.tsv
-as sorted \fIname\fR<TAB>\fIversion\fR<TAB>\fIsha256\fR lines.
+atomically as sorted \fIname\fR<TAB>\fIversion\fR<TAB>\fIsha256\fR lines, and
+deletes superseded copies only after a validated new index excluding them has
+been installed atomically.
 .PP
 The Verdad AppImage is resolved before any APT work from, in order:
 .B VERDAD_APPIMAGE
-(an existing regular file),
+(an existing regular ELF file outside the payload destination; a path
+resolving inside
+.IR payload/apps/verdad/ " is rejected"),
 .IR assets/verdad\-*\-Linux\-x86_64\.AppImage ,
-.IR staging/appimage/verdad/verdad\-*\-Linux\-x86_64\.AppImage ,
-or an existing
-.IR payload/apps/verdad/ .
+or
+.IR staging/appimage/verdad/verdad\-*\-Linux\-x86_64\.AppImage .
+An existing
+.I payload/apps/verdad/
+is never used as a source (destinations are excluded by canonical path).
 If none is found the script fails before touching the payload. There is no
 release zip and no zip/unzip tool is required.
 .PP
@@ -87,6 +107,20 @@ is root's home, not your user's
 set
 .B SWORD_SRC
 explicitly in that case.
+.PP
+Symlinks in local input sources (the
+.B \-\-deb
+file, the Verdad AppImage source,
+.I staging/shared/
+and
+.IR SWORD_SRC
+or
+.IR ~/.sword )
+are allowed and dereferenced to regular files/directories (the directory
+mirrors use \fBrsync \-aL\fR/\fBcp \-aL\fR semantics) with a visible warning
+listing the count and sample target paths; broken links, symlink loops, and
+links or direct entries to special files (FIFOs/devices/sockets) are refused,
+and size checks follow symlinks.
 .SH OPTIONS
 .TP
 .BI \-\-deb " PATH"
@@ -110,11 +144,20 @@ The directory must be dedicated: the script refuses
 .BR / ,
 .BR $HOME ,
 directories containing the repository, and existing non\-empty directories
-without the marker
-.BR .edumintation\-payload
-(new or empty directories receive the marker; the checkout's own
+without a valid
+.B .edumintation\-payload
+marker. A valid marker is a regular non\-symlink file owned by the effective
+UID (or
+.B SUDO_UID
+when run via sudo), at most 4096 bytes, whose exact content is the magic line
+.B EDUMINTATION\-PAYLOAD\-MARKER v1
+followed by the explanatory line
+.B Edumintation offline payload directory. Managed by scripts/refresh\-payload.sh.
+The exact legacy one\-line marker is also accepted for compatibility.
+New or empty directories receive the current marker atomically; the checkout's
+own
 .I payload/
-is trusted).
+is trusted by path.
 .TP
 .B \-\-skip\-apps
 Skip FreeCAD, PrusaSlicer, Calibre and Verdad staging (APT repository only).
@@ -129,11 +172,16 @@ Skip copying/mirroring
 .B \-\-update\-base
 Download newer repository versions of the ISO's base packages into
 .IR payload/debs/
-and record them in
+and record them atomically in
 .IR payload/base\-updates.tsv .
 Needs
 .B xorriso
-and the ISO. Kernel/boot\-chain packages
+and the ISO. An
+.B apt\-cache policy
+failure aborts without overwriting the list. Superseded copies of a package
+are removed only after a validated new
+.I Packages.gz
+excluding them is installed atomically. Kernel/boot\-chain packages
 (\fIlinux\-image*\fR, \fIlinux\-modules*\fR, \fIlinux\-headers*\fR,
 \fIlinux\-generic*\fR, \fIlinux\-signed*\fR, \fIgrub*\fR, \fIshim*\fR) are
 excluded in v1; \fIlinux\-firmware\fR is included.
@@ -170,14 +218,20 @@ SWORD data source directory mirrored into
 .IR payload/files/.sword/ .
 When running as root/sudo the default is root's home; set this explicitly.
 .TP
-.BR VERDAD_APPIMAGE
-Path to an existing Verdad AppImage file. When unset, the script searches
-.IR assets/ ,
-.IR staging/appimage/verdad/ ,
+.B VERDAD_APPIMAGE
+Path to an existing Verdad AppImage file outside the payload destination. When
+unset, the script searches
+.IR assets/
 then
-.I payload/apps/verdad/
+.IR staging/appimage/verdad/
 for
 .IR verdad\-*\-Linux\-x86_64\.AppImage .
+An existing
+.I payload/apps/verdad/
+is never used as a source; a
+.B VERDAD_APPIMAGE
+resolving inside it is rejected, and the source must be a non\-empty ELF
+AppImage.
 .TP
 .BR ISO " (default: " "<repo>/out/linuxmint\-22.3\-autoinstall\.iso" ")"
 Installer ISO used by
@@ -223,6 +277,9 @@ written by
 .I assets/verdad\-*\-Linux\-x86_64\.AppImage
 Default search location for the Verdad AppImage (place the file there or use
 .BR VERDAD_APPIMAGE ).
+An existing
+.I payload/apps/verdad/
+is never treated as an input source.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -231,11 +288,12 @@ Payload refreshed (or help shown).
 .B 1
 Error: missing required tool or configuration, invalid
 .BR \-\-deb ,
-download or dependency closure failure, missing Verdad AppImage, or
+invalid payload marker, download or dependency closure failure, missing or
+invalid Verdad AppImage, rejected source inside the payload destination, or
 .B \-\-update\-base
 failure (missing
 .B xorriso
-or ISO, or apt download/closure failure).
+or ISO, or apt download/policy/closure failure).
 .TP
 .B 2
 Invalid command\-line usage.

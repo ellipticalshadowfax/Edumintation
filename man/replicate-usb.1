@@ -1,11 +1,16 @@
-.TH REPLICATE-USB 1 "2026-12-17" "Edumintation" "Mint Autoinstaller Manual"
+.TH REPLICATE-USB 1 "2026-12-21" "Edumintation" "Mint Autoinstaller Manual"
 .SH NAME
 replicate\-usb.sh \- clone an installed machine's deployed setup onto a blank USB stick
 .SH SYNOPSIS
 .B replicate\-usb.sh
-.B \-\-device
-.I /dev/sdX
+.RB [ \-\-device
+.IR /dev/sdX ]
 .RI [ options ]
+.PP
+.B \-\-device
+is required except with
+.BR \-\-dry\-run ,
+where it is optional.
 .SH DESCRIPTION
 .B replicate\-usb.sh
 builds a new bootable Edumintation installer stick on an installed machine by
@@ -34,7 +39,8 @@ Exact installed \fIPackage\fR<TAB>\fIVersion\fR list after provisioning
 .TP
 .I /var/lib/edumintation/fingerprint.sha256
 SHA\-256 checksums of the golden files; the retained directory is
-\fBroot:root\fR with mode \fBgo\-rwx\fR (~4.8 GB total).
+\fBroot:root\fR with mode \fBgo\-rwx\fR (~5.8 GB total: ISO ~3.1 GB plus
+payload ~2.5 GiB).
 .PP
 When the default retained artifact is used, the script verifies it against
 \fIfingerprint.sha256\fR and the payload against \fIpayload/inventory.txt\fR,
@@ -69,9 +75,14 @@ the baseline, is marked unavailable and cannot be selected. Base packages are
 never upgraded.
 .PP
 Repacked debs are validated before use: Package and Version must match the
-installed package, the file list must equal dpkg\-query \-L, and files must
-match installed md5sums and recorded conffile hashes; a modified or missing
-file marks the package unavailable (supply a pristine deb).
+installed package, the file list must equal dpkg\-query \-L, files must
+match installed md5sums and recorded conffile hashes, control maintainer
+scripts/triggers/shlibs must be byte\-identical to
+\fI/var/lib/dpkg/info/<pkg>.<script>\fR (presence and absence included), and
+symlink targets must match installed links and stay confined to system
+prefixes (\fI/usr\fR, \fI/etc\fR, \fI/lib*\fR, \fI/bin\fR, \fI/sbin\fR,
+\fI/opt\fR, \fI/var\fR, \fI/run\fR, \fI/dev\fR); a modified, missing or
+out\-of\-place file marks the package unavailable (supply a pristine deb).
 .PP
 Hardware drivers/firmware delta packages (for example \fInvidia*\fR,
 \fIfirmware*\fR, \fI*\-microcode\fR, \fIlinux\-image*\fR,
@@ -86,15 +97,27 @@ or when no dialog tool is installed), showing sizes and a free\-space budget.
 By default the contents of \fI/srv/shared\fR replace \fIshared/\fR in the new
 payload (use
 .B \-\-no\-shared
-to keep the base payload's \fIshared/\fR). The base payload's \fIfiles/\fR
+to keep the base payload's \fIshared/\fR). Symlinks in \fI/srv/shared\fR,
+\fIpayload/shared\fR, payload inputs,
+.B \-\-files
+directories, and
+.B \-\-deb
+or
+.B \-\-deb\-dir
+sources are allowed and dereferenced to regular files/directories with a
+visible warning listing the count and sample target paths; broken links,
+symlink loops, and links or direct entries to special files
+(FIFOs/devices/sockets) are refused. Dry\-run and size checks follow symlinks.
+The base payload's \fIfiles/\fR
 is not carried over; only folders given with
 .B \-\-files
-are copied into \fIfiles/\fR, with symlinks dereferenced.
+are copied into \fIfiles/\fR.
 .PP
 The script assembles a temporary payload tree (base \fIdebs/\fR plus selected
 deltas, base \fIapps/\fR, the chosen \fIshared/\fR and \fIfiles/\fR, a sorted
 union \fIextra\-packages.txt\fR, and a freshly rebuilt \fIdebs/Packages.gz\fR),
-checks device safety and stick size (ISO + payload + 128 MiB margin), then
+checks device safety and stick size (ISO + payload + 128 MiB margin), shows the
+confirmation with model/serial/size, re\-verifies device identity, and then
 invokes
 .BR write\-usb.sh
 with
@@ -103,6 +126,10 @@ with
 .BR \-\-payload ,
 and
 .BR \-\-yes .
+The confirmation displays model/serial/size, and device identity is revalidated
+immediately before invoking
+.BR write\-usb.sh ,
+which owns the cross\-process USB writer lock.
 The resulting stick carries \fIISO/\fR, \fItools/\fR and the payload, and can
 be used on the next machine exactly like any Edumintation stick. The
 temporary work tree is removed after a successful write unless
@@ -134,7 +161,9 @@ Run as root (\fBsudo\fR or \fBpkexec\fR). Requires \fBxorriso\fR, \fBdpkg\fR,
 .SH OPTIONS
 .TP
 .BI \-\-device " /dev/sdX"
-Whole USB/removable disk to overwrite. Required and destructive. Must be an
+Whole USB/removable disk to overwrite. Required (except for
+.BR \-\-dry\-run )
+and destructive. Must be an
 absolute \fI/dev/...\fR path to a block device that is not a partition, not
 read\-only, not the root disk, not mounted, and not in use as swap.
 It is also refused when it has layered block devices or active holders
@@ -152,15 +181,21 @@ Base payload directory (default:
 .TP
 .BI \-\-deb\-dir " DIR"
 Additional directory containing \fI.deb\fR files to index. May be given more
-than once.
+than once; symlinks are dereferenced to regular files with a warning (broken
+links, symlink loops, and links or direct entries to special files are
+refused).
 .TP
 .BI \-\-deb " FILE"
-Additional \fI.deb\fR file. May be given more than once.
+Additional \fI.deb\fR file. May be given more than once; symlinks are
+dereferenced to regular files with a warning (broken links, symlink loops, and
+links or direct entries to special files are refused).
 .TP
 .BI \-\-files " DIR"
 Folder whose contents are copied into the new payload's \fIfiles/\fR
 (installed into the admin home). May be given more than once; symlinks are
-dereferenced and dotfiles/sensitive directories produce warnings.
+dereferenced to regular files/directories with a warning (broken links,
+symlink loops, and links or direct entries to special files are refused) and
+dotfiles/sensitive directories produce warnings.
 .TP
 .B \-\-no\-shared
 Keep the base payload's \fIshared/\fR instead of cloning \fI/srv/shared\fR.

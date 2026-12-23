@@ -28,6 +28,8 @@
 # Uses bash, zenity, lsblk/util-linux, debconf, apt-get and chroot.
 #
 set -u
+# Propagate ERR trap into functions so early failures can record context.
+set -E
 
 # Match preinstall.sh: force a UTF-8 locale so zenity dialogs never fail on
 # non-ASCII arguments regardless of the inherited live-session locale.
@@ -56,6 +58,9 @@ PKGS=(
     goldendict-wordnet
     wordnet
     gimp
+    solidcraft
+    poppler-utils
+    libpoppler-cpp0t64
     network-manager-openvpn
     network-manager-openvpn-gnome
     recoll
@@ -97,9 +102,15 @@ DATA_MOUNTED_BY_US=0
 TMP_DIR=""
 FAIL_REASON=""
 TARGET_USER=""
+TARGET_UID=""
+TARGET_GID=""
 RESTRICTED_USER=""
 RESTRICTED_UID=""
 RESTRICTED_GID=""
+PROVISIONING_MAIN_ACTIVE=0
+OUTCOME_UI_REACHED=0
+EARLY_ERROR_NOTICE_SHOWN=0
+EARLY_ERR_CONTEXT=""
 
 # Phase/progress dialog state (best effort: logs only when zenity is absent
 # or there is no graphical display).
@@ -318,6 +329,8 @@ cleanup_env() {
         TMP_DIR=""
     fi
     rm -rf "$TARGET/tmp/verdad-install" "$TARGET"/tmp/mint-calibre.* "$TARGET"/tmp/mint-freecad-icon.* "$TARGET"/tmp/mint-prusaslicer-icon.* "$TARGET"/tmp/mint-verdad-icon.* 2>/dev/null || true
+    # Idempotent and safe under set -e / repeated EXIT+SIGNAL cleanup.
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -382,19 +395,117 @@ mount_mint_data() {
     return 0
 }
 
+is_normal_login_uid() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -ge 1000 ] || return 1
+    [ "$1" -ne 65534 ] || return 1
+    return 0
+}
+
 find_target_user() {
-    local u="" reply
-    if [ -r "$TARGET/etc/passwd" ]; then
-        u="$(awk -F: '$3 == 1000 { print $1; exit }' "$TARGET/etc/passwd" 2>/dev/null || true)"
-    fi
-    if [ -z "$u" ] && command -v debconf-communicate >/dev/null 2>&1; then
+    local reply="" candidate="" uid="" marker_user="" sudo_members=""
+    local sudo_count=0 sudo_name="" other_count=0 other_name=""
+    local pw_name pw_pass pw_uid pw_gid pw_gecos pw_home pw_shell
+
+    if command -v debconf-communicate >/dev/null 2>&1; then
         reply="$(printf 'GET passwd/username\n' | debconf-communicate ubiquity 2>/dev/null || true)"
         case "$reply" in
-            0\ *) u="${reply#0 }" ;;
+            0\ *) candidate="${reply#0 }" ;;
         esac
     fi
-    [ -n "$u" ] || return 1
-    printf '%s\n' "$u"
+
+    # Prefer the debconf username when it resolves to a normal target account.
+    if [ -n "$candidate" ] && [ -r "$TARGET/etc/passwd" ]; then
+        uid="$(awk -F: -v u="$candidate" '$1 == u { print $3; exit }' "$TARGET/etc/passwd" 2>/dev/null || true)"
+        if is_normal_login_uid "${uid:-}"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+
+    # Otherwise infer the installer-created admin from the target passwd:
+    # any normal login uid >= 1000 (not only 1000), skipping nobody and any
+    # marked/profile-matching restricted learner. Prefer a sudo member.
+    if [ -r "$TARGET/etc/passwd" ]; then
+        marker_user="$(cat "$TARGET/etc/mint-restricted-user" 2>/dev/null || true)"
+        sudo_members="$(awk -F: '$1 == "sudo" { print "," $4 ","; exit }' "$TARGET/etc/group" 2>/dev/null || true)"
+        while IFS=: read -r pw_name pw_pass pw_uid pw_gid pw_gecos pw_home pw_shell; do
+            [ -n "${pw_name:-}" ] || continue
+            is_normal_login_uid "${pw_uid:-}" || continue
+            [ "$pw_name" != "$marker_user" ] || continue
+            [ "${pw_gecos:-}" != "Restricted Learner" ] || continue
+            case "${pw_shell:-}" in
+                ""|*/nologin|*/false|*/sync|*/shutdown|*/halt) continue ;;
+            esac
+            case "$sudo_members" in
+                *",$pw_name,"*)
+                    sudo_count=$((sudo_count + 1))
+                    sudo_name="$pw_name"
+                    ;;
+                *)
+                    other_count=$((other_count + 1))
+                    other_name="$pw_name"
+                    ;;
+            esac
+        done < "$TARGET/etc/passwd"
+        if [ "$sudo_count" -eq 1 ]; then
+            printf '%s\n' "$sudo_name"
+            return 0
+        fi
+        if [ "$sudo_count" -eq 0 ] && [ "$other_count" -eq 1 ]; then
+            printf '%s\n' "$other_name"
+            return 0
+        fi
+    fi
+
+    # Fall back to the debconf username when passwd lookup cannot infer one.
+    if [ -n "$candidate" ]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    return 1
+}
+
+resolve_target_user_ids() {
+    local uid="" gid=""
+    if [ -z "${TARGET_USER:-}" ]; then
+        fail "Target user not determined before resolving uid/gid"
+        return 1
+    fi
+    uid="$(chroot "$TARGET" id -u "$TARGET_USER" 2>/dev/null || true)"
+    case "${uid:-}" in
+        ''|*[!0-9]*)
+            uid="$(awk -F: -v u="$TARGET_USER" '$1 == u { print $3; exit }' "$TARGET/etc/passwd" 2>/dev/null || true)"
+            ;;
+    esac
+    gid="$(chroot "$TARGET" id -g "$TARGET_USER" 2>/dev/null || true)"
+    case "${gid:-}" in
+        ''|*[!0-9]*)
+            gid="$(awk -F: -v u="$TARGET_USER" '$1 == u { print $4; exit }' "$TARGET/etc/passwd" 2>/dev/null || true)"
+            ;;
+    esac
+    case "${uid:-}" in
+        ''|*[!0-9]*)
+            fail "Could not resolve uid for target user '$TARGET_USER'"
+            return 1
+            ;;
+    esac
+    case "${gid:-}" in
+        ''|*[!0-9]*)
+            fail "Could not resolve gid for target user '$TARGET_USER'"
+            return 1
+            ;;
+    esac
+    if ! is_normal_login_uid "$uid" || [ "$gid" -eq 0 ]; then
+        fail "Refusing to use non-login/root uid/gid ($uid:$gid) for target user '$TARGET_USER' (normal login uid >= 1000 required)"
+        return 1
+    fi
+    TARGET_UID="$uid"
+    TARGET_GID="$gid"
+    log "Target user $TARGET_USER ids: uid=$TARGET_UID gid=$TARGET_GID"
+    return 0
 }
 
 copy_user_files() {
@@ -438,7 +549,7 @@ copy_user_files() {
             || { fail "Failed to normalize file permissions in /home/$TARGET_USER"; return 1; }
         run_cmd find "$home" -type f \( -name '*.sh' -o -name '*.py' -o -name '*.desktop' \) -exec chmod 0755 {} + \
             || { fail "Failed to set executable bits in /home/$TARGET_USER"; return 1; }
-        run_cmd chown -R 1000:1000 "$home" || { fail "Failed to chown /home/$TARGET_USER to 1000:1000"; return 1; }
+        run_cmd chown -R "$TARGET_UID:$TARGET_GID" "$home" || { fail "Failed to chown /home/$TARGET_USER to $TARGET_UID:$TARGET_GID"; return 1; }
         if [ -d "$home/.sword" ]; then
             log "Verdad SWORD user data present at /home/$TARGET_USER/.sword"
         else
@@ -446,7 +557,7 @@ copy_user_files() {
         fi
     else
         log "WARNING: MINT_DATA/files/ not present; skipping user file copy"
-        chown 1000:1000 "$home" >>"$LOG" 2>&1 || true
+        chown "$TARGET_UID:$TARGET_GID" "$home" >>"$LOG" 2>&1 || true
     fi
     return 0
 }
@@ -552,13 +663,30 @@ apt_local_stage() {
         done < "$DATA_MNT/extra-packages.txt"
         log "Extra drop-in packages: ${install_pkgs[*]:${#PKGS[@]}}"
     fi
-    run_cmd chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none \
-        apt-get -y --no-install-recommends \
+    log "RUN: chroot $TARGET apt-get -y --no-install-recommends --no-remove install ${install_pkgs[*]}"
+    local apt_out="" apt_rc=0 removed_pkg=""
+    apt_out="$(chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none \
+        apt-get -y --no-install-recommends --no-remove \
             -o Dpkg::Options::=--force-confdef \
             -o Dpkg::Options::=--force-confold \
             -o Acquire::Retries=0 \
-            install "${install_pkgs[@]}" \
-        || { fail "Offline apt-get install failed for: ${install_pkgs[*]}"; return 1; }
+            install "${install_pkgs[@]}" 2>&1)"
+    apt_rc=$?
+    [ -n "$apt_out" ] && printf '%s\n' "$apt_out" >>"$LOG" 2>/dev/null || true
+    removed_pkg="$(printf '%s\n' "$apt_out" | awk '
+        /^Remv / { print $2; exit }
+        /following packages will be REMOVED/ { inrem=1; next }
+        inrem && /^[[:space:]]+[^[:space:]]/ { print $1; exit }
+        inrem && !/^[[:space:]]/ { exit }
+    ')"
+    if [ -n "$removed_pkg" ] || printf '%s\n' "$apt_out" | grep -q 'will be REMOVED'; then
+        fail "Offline apt-get install would remove package ${removed_pkg:-<unnamed>}; aborting (apt-get --no-remove)"
+        return 1
+    fi
+    if [ "$apt_rc" -ne 0 ]; then
+        fail "Offline apt-get install failed for: ${install_pkgs[*]}"
+        return 1
+    fi
 
     for pkg in "${install_pkgs[@]}"; do
         if ! chroot "$TARGET" dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
@@ -752,6 +880,58 @@ enable_timekpr_service() {
 # ---------------------------------------------------------------------------
 # Second (restricted) user, admin home hardening, shared folder
 # ---------------------------------------------------------------------------
+restricted_account_is_installer_profile() {
+    local user="$1" line="" pw_name="" pw_pass="" pw_uid="" pw_gid=""
+    local pw_gecos="" pw_home="" pw_shell="" users_gid="" group_name="" group_members=""
+
+    [ -n "$user" ] || return 1
+    [ "$user" != "root" ] || return 1
+    line="$(awk -F: -v u="$user" '$1 == u { print $0; exit }' "$TARGET/etc/passwd" 2>/dev/null || true)"
+    [ -n "$line" ] || return 1
+    IFS=: read -r pw_name pw_pass pw_uid pw_gid pw_gecos pw_home pw_shell <<<"$line"
+    is_normal_login_uid "${pw_uid:-}" || return 1
+    if [ -n "${TARGET_UID:-}" ] && [ "$pw_uid" -eq "$TARGET_UID" ]; then
+        return 1
+    fi
+    users_gid="$(awk -F: '$1 == "users" { print $3; exit }' "$TARGET/etc/group" 2>/dev/null || true)"
+    [ -n "$users_gid" ] || return 1
+    [ "${pw_gid:-}" = "$users_gid" ] || return 1
+    [ "${pw_gecos:-}" = "Restricted Learner" ] || return 1
+    [ "${pw_home:-}" = "/home/$user" ] || return 1
+    [ "${pw_shell:-}" = "/bin/bash" ] || return 1
+    [ -r "$TARGET/etc/group" ] || return 1
+    while IFS=: read -r group_name _ _ group_members; do
+        case ",${group_members:-}," in
+            *",$user,"*)
+                case ",users,${ALLOWED_RESTRICTED_GROUPS}," in
+                    *",$group_name,"*) ;;
+                    *) return 1 ;;
+                esac
+                ;;
+        esac
+    done < "$TARGET/etc/group"
+    return 0
+}
+
+write_restricted_marker() {
+    local user="$1" marker="$TARGET/etc/mint-restricted-user" tmp=""
+    mkdir -p "$TARGET/etc" || { fail "Could not create $TARGET/etc for restricted marker"; return 1; }
+    tmp="$(mktemp "${marker}.XXXXXX" 2>/dev/null)" \
+        || { fail "Could not create temporary restricted-learner marker for $marker"; return 1; }
+    if ! printf '%s\n' "$user" > "$tmp" 2>>"$LOG"; then
+        rm -f "$tmp" 2>/dev/null || true
+        fail "Could not write temporary restricted-learner marker $tmp"
+        return 1
+    fi
+    chmod 0644 "$tmp" 2>/dev/null || true
+    if ! mv -f "$tmp" "$marker" >>"$LOG" 2>&1; then
+        rm -f "$tmp" 2>/dev/null || true
+        fail "Could not install restricted-learner marker $marker"
+        return 1
+    fi
+    return 0
+}
+
 read_second_user() {
     local line1="" line2="" existing_uid="" marker_user=""
 
@@ -805,12 +985,22 @@ read_second_user() {
                 return 1
                 ;;
         esac
-        if [ "$existing_uid" -le 1000 ]; then
-            fail "Refusing restricted learner username '$line1': existing account has reserved uid $existing_uid (must be > 1000)"
+        if ! is_normal_login_uid "$existing_uid"; then
+            fail "Refusing restricted learner username '$line1': existing account has reserved/non-login uid $existing_uid (must be a normal login uid >= 1000)"
             return 1
         fi
-        if [ "$marker_user" != "$line1" ]; then
-            fail "Refusing restricted learner username '$line1': account already exists but was not created by this installer (marker /etc/mint-restricted-user missing or does not match)"
+        if [ -n "${TARGET_UID:-}" ] && [ "$existing_uid" -eq "$TARGET_UID" ]; then
+            fail "Refusing restricted learner username '$line1': existing account uid $existing_uid collides with admin account '$TARGET_USER'"
+            return 1
+        fi
+        if [ "$marker_user" = "$line1" ]; then
+            if ! restricted_account_is_installer_profile "$line1"; then
+                log "WARNING: restricted learner '$line1' has the installer marker but a nonstandard profile; it will be repaired on retry"
+            fi
+        elif restricted_account_is_installer_profile "$line1"; then
+            log "Restricted learner '$line1' matches the installer-created profile but its marker is missing/mismatched; the marker will be finished on retry"
+        else
+            fail "Refusing restricted learner username '$line1': existing account does not match the installer-created restricted learner profile (and has no matching marker)"
             return 1
         fi
     fi
@@ -841,26 +1031,45 @@ create_restricted_user() {
                 return 1
                 ;;
         esac
-        if [ "$existing_uid" -le 1000 ]; then
-            fail "Refusing to modify existing account '$RESTRICTED_USER' with reserved uid $existing_uid (must be > 1000)"
+        if ! is_normal_login_uid "$existing_uid"; then
+            fail "Refusing to modify existing account '$RESTRICTED_USER' with reserved/non-login uid $existing_uid (must be a normal login uid >= 1000)"
             return 1
         fi
-        if [ "$marker_user" != "$RESTRICTED_USER" ]; then
-            fail "Account '$RESTRICTED_USER' already exists but was not created by this installer (marker $marker missing or does not match)"
+        if [ -n "${TARGET_UID:-}" ] && [ "$existing_uid" -eq "$TARGET_UID" ]; then
+            fail "Refusing to modify existing account '$RESTRICTED_USER': uid $existing_uid collides with admin account '$TARGET_USER'"
+            return 1
+        fi
+        if [ "$marker_user" = "$RESTRICTED_USER" ]; then
+            if ! restricted_account_is_installer_profile "$RESTRICTED_USER"; then
+                log "WARNING: existing restricted learner $RESTRICTED_USER has the installer marker but a nonstandard profile; repairing it"
+            fi
+        elif restricted_account_is_installer_profile "$RESTRICTED_USER"; then
+            write_restricted_marker "$RESTRICTED_USER" || return 1
+            log "Reconciled restricted-learner marker $marker for existing installer-created account $RESTRICTED_USER"
+        else
+            fail "Account '$RESTRICTED_USER' already exists but does not match the installer-created restricted learner profile (refusing foreign account)"
             return 1
         fi
         log "Restricted learner $RESTRICTED_USER already exists; re-applying groups and credentials (idempotent retry)"
         # Replace supplementary groups exactly (no -a) so forbidden groups
         # cannot linger from a previous/foreign account configuration.
-        # Also keep the greeter display name (GECOS) set.
-        run_cmd chroot "$TARGET" usermod -c 'Restricted Learner' -g users -G "$ALLOWED_RESTRICTED_GROUPS" "$RESTRICTED_USER" \
+        # Also repair GECOS/home/shell and primary group for a retry after a
+        # partially completed useradd.
+        run_cmd chroot "$TARGET" usermod -c 'Restricted Learner' -d "/home/$RESTRICTED_USER" -s /bin/bash -g users -G "$ALLOWED_RESTRICTED_GROUPS" "$RESTRICTED_USER" \
             || { fail "Could not update groups for existing restricted learner $RESTRICTED_USER"; return 1; }
     else
+        # Write the marker BEFORE creating the account so an interruption
+        # between useradd and marker finalization can never leave an
+        # unrecoverable half-created restricted learner.  A retry also
+        # verifies the passwd profile before accepting/marking an existing
+        # account, so a genuinely foreign account is still refused.
+        write_restricted_marker "$RESTRICTED_USER" || return 1
+        log "Wrote restricted-learner marker before creating account $RESTRICTED_USER"
         run_cmd chroot "$TARGET" useradd -m -s /bin/bash -c 'Restricted Learner' -g users -G "$ALLOWED_RESTRICTED_GROUPS" "$RESTRICTED_USER" \
             || { fail "Could not create restricted learner $RESTRICTED_USER"; return 1; }
-        printf '%s\n' "$RESTRICTED_USER" > "$marker" \
-            || { fail "Could not write restricted-learner marker $marker"; return 1; }
-        chmod 0644 "$marker" 2>/dev/null || true
+        if [ "$(cat "$marker" 2>/dev/null || true)" != "$RESTRICTED_USER" ]; then
+            write_restricted_marker "$RESTRICTED_USER" || return 1
+        fi
     fi
 
     if ! printf '%s:%s\n' "$RESTRICTED_USER" "$RESTRICTED_SECRET" | chroot "$TARGET" chpasswd >>"$LOG" 2>&1; then
@@ -874,8 +1083,12 @@ create_restricted_user() {
         fail "Could not resolve uid/gid for restricted learner $RESTRICTED_USER"
         return 1
     fi
-    if [ "$RESTRICTED_USER" = "root" ] || [ "$uid" = "0" ] || [ "$uid" -le 1000 ]; then
-        fail "Restricted learner '$RESTRICTED_USER' must not be uid <= 1000 or root (got uid $uid)"
+    if [ "$RESTRICTED_USER" = "root" ] || ! is_normal_login_uid "$uid"; then
+        fail "Restricted learner '$RESTRICTED_USER' must have a normal login uid >= 1000 and not be root/nobody (got uid $uid)"
+        return 1
+    fi
+    if [ -n "${TARGET_UID:-}" ] && [ "$uid" -eq "$TARGET_UID" ]; then
+        fail "Restricted learner '$RESTRICTED_USER' uid $uid collides with admin account '$TARGET_USER' (uid $TARGET_UID)"
         return 1
     fi
     RESTRICTED_UID="$uid"
@@ -927,7 +1140,7 @@ setup_shared_dir() {
         log "MINT_DATA/shared/ not present; /srv/shared will be an empty shared folder"
     fi
 
-    run_cmd chown -R "1000:$shared_gid" "$srv" || { fail "Could not chown /srv/shared to 1000:shared"; return 1; }
+    run_cmd chown -R "$TARGET_UID:$shared_gid" "$srv" || { fail "Could not chown /srv/shared to $TARGET_UID:shared"; return 1; }
     find "$srv" -type d -exec chmod 2750 {} + || { fail "Could not chmod directories in /srv/shared"; return 1; }
     chmod 2750 "$srv" || { fail "Could not set setgid mode 2750 on /srv/shared"; return 1; }
     find "$srv" -type f -exec chmod 0640 {} + || { fail "Could not chmod files in /srv/shared"; return 1; }
@@ -937,7 +1150,7 @@ setup_shared_dir() {
         || { fail "Could not set executable bits in /srv/shared"; return 1; }
 
     ln -sfn /srv/shared "$home_admin/Shared" || { fail "Could not create admin Shared symlink"; return 1; }
-    run_cmd chown -h 1000:1000 "$home_admin/Shared" || true
+    run_cmd chown -h "$TARGET_UID:$TARGET_GID" "$home_admin/Shared" || true
     ln -sfn /srv/shared "$home_res/Shared" || { fail "Could not create restricted Shared symlink"; return 1; }
     run_cmd chown -h "$RESTRICTED_UID:$RESTRICTED_GID" "$home_res/Shared" || true
 
@@ -967,26 +1180,26 @@ setup_shared_dir() {
         fi
     fi
     if [ -d "$sword_srv" ]; then
-        run_cmd chown -R "1000:$shared_gid" "$sword_srv" \
-            || { fail "Could not chown /srv/shared/.sword to 1000:shared"; return 1; }
+        run_cmd chown -R "$TARGET_UID:$shared_gid" "$sword_srv" \
+            || { fail "Could not chown /srv/shared/.sword to $TARGET_UID:shared"; return 1; }
         find "$sword_srv" -type d -exec chmod 2750 {} + \
             || { fail "Could not chmod directories in /srv/shared/.sword"; return 1; }
         find "$sword_srv" -type f -exec chmod 0640 {} + \
             || { fail "Could not chmod files in /srv/shared/.sword"; return 1; }
         ln -sfn /srv/shared/.sword "$home_admin/.sword" \
             || { fail "Could not create admin ~/.sword symlink"; return 1; }
-        run_cmd chown -h 1000:1000 "$home_admin/.sword" || true
+        run_cmd chown -h "$TARGET_UID:$TARGET_GID" "$home_admin/.sword" || true
         ln -sfn /srv/shared/.sword "$home_res/.sword" \
             || { fail "Could not create restricted ~/.sword symlink"; return 1; }
         run_cmd chown -h "$RESTRICTED_UID:$RESTRICTED_GID" "$home_res/.sword" || true
         log "SWORD modules shared at /srv/shared/.sword for $TARGET_USER and $RESTRICTED_USER (~/.sword symlinks)"
     fi
 
-    if [ "$(stat -c '%u:%g %a' "$srv" 2>/dev/null)" != "1000:$shared_gid 2750" ]; then
-        fail "/srv/shared ownership/mode is not 1000:shared 2750 (got: $(stat -c '%u:%g %a' "$srv" 2>/dev/null))"
+    if [ "$(stat -c '%u:%g %a' "$srv" 2>/dev/null)" != "$TARGET_UID:$shared_gid 2750" ]; then
+        fail "/srv/shared ownership/mode is not $TARGET_UID:shared 2750 (got: $(stat -c '%u:%g %a' "$srv" 2>/dev/null))"
         return 1
     fi
-    log "Shared folder ready: /srv/shared (1000:shared 2750), Shared symlinks in both homes, Nemo bookmark for $RESTRICTED_USER"
+    log "Shared folder ready: /srv/shared ($TARGET_UID:shared 2750), Shared symlinks in both homes, Nemo bookmark for $RESTRICTED_USER"
     return 0
 }
 
@@ -1050,8 +1263,86 @@ setup_user_quota() {
         log "$TARGET already mounted with usrquota"
     fi
 
-    run_cmd chroot "$TARGET" quotacheck -cumf / || { fail "quotacheck -cumf / failed in target"; return 1; }
-    run_cmd chroot "$TARGET" quotaon -u / || { fail "quotaon -u / failed in target"; return 1; }
+    # Quota-enable sequence (idempotent across retries):
+    #   1. Detect current state on / inside target: user quota on/off, group
+    #      quota on/off, and whether a user quota file (aquota.user/quota.user)
+    #      exists. quotaon -p prints state but exits non-zero when quotas are
+    #      ON, so test its output instead of its exit code.
+    #   2. If user quota is already ON and its quota file exists, skip both
+    #      quotacheck and quotaon: running quotacheck (-m/-f) while quotas are
+    #      active can corrupt/desync accounting while provisioning writes.
+    #   3. If the user quota file is missing (initial install), run quotacheck
+    #      -cumf / ONLY with all quota types OFF. A quota type already on in a
+    #      partial state is temporarily quotaoff'd and restored after setup.
+    #   4. If the user quota file exists but user quota is off (e.g. a prior
+    #      attempt stopped after quotacheck), skip quotacheck and only enable
+    #      user quota with quotaon.
+    #   5. Enable user quota if still off (treating quotaon's EBUSY-style
+    #      non-zero exit as success when quotaon -p now reports it on), restore
+    #      any temporarily disabled group quota, then continue with setquota.
+    quota_type_is_on() {
+        chroot "$TARGET" env LC_ALL=C quotaon -p "$1" / 2>>"$LOG" | grep -q ' is on'
+    }
+    quota_user_file_present() {
+        [ -f "$TARGET/aquota.user" ] || [ -f "$TARGET/quota.user" ]
+    }
+    local user_quota_on=0 group_quota_on=0 user_quota_files=0 turned_off_group=0
+    quota_type_is_on -u && user_quota_on=1
+    quota_type_is_on -g && group_quota_on=1
+    quota_user_file_present && user_quota_files=1
+    log "Quota state before setup on $TARGET/: user=$([ "$user_quota_on" -eq 1 ] && printf on || printf off), group=$([ "$group_quota_on" -eq 1 ] && printf on || printf off), user_quota_file=$([ "$user_quota_files" -eq 1 ] && printf present || printf missing)"
+
+    if [ "$user_quota_on" -eq 1 ] && [ "$user_quota_files" -eq 1 ]; then
+        log "User quotas already enabled on / in target with quota files present; skipping quotacheck and quotaon"
+    else
+        if [ "$user_quota_files" -eq 0 ]; then
+            if [ "$user_quota_on" -eq 1 ]; then
+                log "User quota is on but its quota file is missing; temporarily disabling user quota before quotacheck"
+                run_cmd chroot "$TARGET" quotaoff -u / || { fail "quotaoff -u / failed before quotacheck"; return 1; }
+            fi
+            if [ "$group_quota_on" -eq 1 ]; then
+                log "Group quota is on while user quota files are missing; temporarily disabling group quota for quotacheck"
+                run_cmd chroot "$TARGET" quotaoff -g / || { fail "quotaoff -g / failed before quotacheck"; return 1; }
+                turned_off_group=1
+            fi
+            if quota_type_is_on -u || quota_type_is_on -g; then
+                fail "Refusing to run quotacheck: quotas are still enabled on / in target"
+                return 1
+            fi
+            run_cmd chroot "$TARGET" quotacheck -cumf / || { fail "quotacheck -cumf / failed in target"; return 1; }
+            log "quotacheck -cumf / completed in target with quotas off"
+        else
+            log "User quota files present on / in target; skipping quotacheck"
+        fi
+
+        if quota_type_is_on -u; then
+            log "User quotas already enabled on / in target; skipping quotaon"
+        else
+            if ! run_cmd chroot "$TARGET" env LC_ALL=C quotaon -u /; then
+                if quota_type_is_on -u; then
+                    log "quotaon -u / returned non-zero but user quotas are enabled on / (treating as success)"
+                else
+                    fail "quotaon -u / failed in target"
+                    return 1
+                fi
+            else
+                log "User quotas enabled on / in target"
+            fi
+        fi
+
+        if [ "$turned_off_group" -eq 1 ]; then
+            if ! run_cmd chroot "$TARGET" env LC_ALL=C quotaon -g /; then
+                if quota_type_is_on -g; then
+                    log "quotaon -g / returned non-zero but group quotas are enabled on / (treating as success)"
+                else
+                    fail "Could not re-enable group quota on / after quotacheck"
+                    return 1
+                fi
+            else
+                log "Group quotas re-enabled on / in target"
+            fi
+        fi
+    fi
 
     avail_kb="$(df -Pk "$TARGET" | awk 'NR==2 {print $4}')"
     case "$avail_kb" in ''|*[!0-9]*) fail "Could not determine free space on $TARGET (got '$avail_kb')"; return 1 ;; esac
@@ -1073,7 +1364,7 @@ setup_user_quota() {
     run_cmd chroot "$TARGET" setquota -u "$RESTRICTED_USER" "$limit_kb" "$limit_kb" "$inode_limit" "$inode_limit" / \
         || { fail "setquota failed for $RESTRICTED_USER on /"; return 1; }
 
-    hard="$(chroot "$TARGET" repquota -u / 2>>"$LOG" | awk -v u="$RESTRICTED_USER" '$1==u {print $5; exit}' || true)"
+    hard="$(chroot "$TARGET" env LC_ALL=C repquota -u -v / 2>>"$LOG" | awk -v u="$RESTRICTED_USER" '$1==u {print $5; exit}' || true)"
     if [ -z "$hard" ] || ! [[ "$hard" =~ ^[0-9]+$ ]] || [ "$hard" -le 0 ]; then
         fail "Quota verification failed: no active hard block limit reported for $RESTRICTED_USER (got '$hard')"
         return 1
@@ -1154,10 +1445,19 @@ fi
 quota_used_kb() {
     local used=""
     if command -v quota >/dev/null 2>&1; then
-        used="$(quota --show-mntpoint -u "$USER_NAME" 2>/dev/null | awk '$1=="/" { v=$2; gsub(/[^0-9]/, "", v); print v; exit }')"
+        # quota-tools 4.06: -w prevents line wrapping, --hide-device removes
+        # the device column, --show-mntpoint makes the mount point field $1,
+        # and -v keeps a row for a zero-usage user.  The resulting row is:
+        #   /   <used>[*] <soft> <hard> <grace> ...
+        # so $2 is used blocks (optionally suffixed with '*').
+        used="$(LC_ALL=C quota -w -v --hide-device --show-mntpoint -u "$USER_NAME" 2>/dev/null \
+            | awk '$1=="/" { v=$2; gsub(/[^0-9]/, "", v); if (v != "") { print v; exit } }')"
     fi
     if [ -z "$used" ] && command -v repquota >/dev/null 2>&1; then
-        used="$(repquota -u / 2>/dev/null | awk -v u="$USER_NAME" '$1==u { v=$3; gsub(/[^0-9]/, "", v); print v; exit }')"
+        # repquota -v includes users with zero usage. Columns:
+        # $1 user, $2 status, $3 used, $4 soft, $5 hard, $6 grace, ...
+        used="$(LC_ALL=C repquota -u -v / 2>/dev/null \
+            | awk -v u="$USER_NAME" '$1==u { v=$3; gsub(/[^0-9]/, "", v); if (v != "") { print v; exit } }')"
     fi
     case "${used:-}" in ''|*[!0-9]*) return 1 ;; esac
     printf '%s' "$used"
@@ -1287,10 +1587,17 @@ CUR_GB="$(sed -n 's/^LIMIT_GB=//p' "$CONF" | head -n 1)"
 USED_KB=""
 if [ "$(id -u)" -eq 0 ]; then
     if command -v quota >/dev/null 2>&1; then
-        USED_KB="$(quota --show-mntpoint -u "$USER_NAME" 2>/dev/null | awk '$1=="/" { v=$2; gsub(/[^0-9]/, "", v); print v; exit }')"
+        # quota-tools 4.06: -w --hide-device --show-mntpoint -v gives a
+        # single row with mount point $1 and used blocks $2 (used may carry
+        # a '*' over-quota marker); -v keeps zero-usage entries.
+        USED_KB="$(LC_ALL=C quota -w -v --hide-device --show-mntpoint -u "$USER_NAME" 2>/dev/null \
+            | awk '$1=="/" { v=$2; gsub(/[^0-9]/, "", v); if (v != "") { print v; exit } }')"
     fi
     if [ -z "$USED_KB" ] && command -v repquota >/dev/null 2>&1; then
-        USED_KB="$(repquota -u / 2>/dev/null | awk -v u="$USER_NAME" '$1==u { v=$3; gsub(/[^0-9]/, "", v); print v; exit }')"
+        # repquota -v includes users with zero usage; $1 user, $2 status,
+        # $3 used blocks.
+        USED_KB="$(LC_ALL=C repquota -u -v / 2>/dev/null \
+            | awk -v u="$USER_NAME" '$1==u { v=$3; gsub(/[^0-9]/, "", v); if (v != "") { print v; exit } }')"
     fi
 elif command -v pkexec >/dev/null 2>&1; then
     # quota(1) only lets root query another user's usage; ask the setuid-style
@@ -1486,7 +1793,11 @@ hide_launchers() {
         case "$tb" in
             *client*|*indicator*) continue ;;
         esac
-        if grep -qiE '(^|[^a-z])(su|superuser|admin)([^a-z]|$)' "$tf" 2>/dev/null; then
+        # Hide timekpr admin launchers by filename (timekpr-admin.desktop
+        # does not mention admin/su in its Name/Exec) or by content
+        # (timekpr-admin-su.desktop has "(SU)"/"superuser").
+        if [[ "$tb" == timekpr-admin*.desktop ]] \
+           || grep -qiE '(^|[^a-z])(su|superuser|admin)([^a-z]|$)' "$tf" 2>/dev/null; then
             dest="$dir/$tb"
             awk 'BEGIN { inmain=0; done=0 }
                  /^\[Desktop Entry\]$/ { print; inmain=1; if (!done) { print "Hidden=true"; done=1 }; next }
@@ -1508,6 +1819,20 @@ hide_launchers() {
             || { fail "Could not write timekpr launcher stub $dest"; return 1; }
         log "Hid timekpr SU launcher timekpr-next-superuser.desktop for $RESTRICTED_USER (no SU desktop file found; wrote Hidden=true stub)"
     fi
+
+    # Verify every timekpr admin desktop entry installed in the target has a
+    # Hidden=true override for the restricted learner (both
+    # timekpr-admin.desktop and timekpr-admin-su.desktop when present).
+    for tf in "$TARGET/usr/share/applications"/timekpr-admin*.desktop; do
+        [ -e "$tf" ] || continue
+        tb="${tf##*/}"
+        dest="$dir/$tb"
+        if [ ! -f "$dest" ] || ! grep -q '^Hidden=true$' "$dest" 2>/dev/null; then
+            fail "timekpr admin launcher $tb was not hidden for $RESTRICTED_USER"
+            return 1
+        fi
+        log "Verified timekpr admin launcher hidden: $tb"
+    done
 
     run_cmd chown -R "$RESTRICTED_UID:$RESTRICTED_GID" "$TARGET/home/$RESTRICTED_USER/.local" \
         || { fail "Could not chown $dir to $RESTRICTED_UID:$RESTRICTED_GID"; return 1; }
@@ -1533,11 +1858,19 @@ verify_restricted_setup() {
         fail "Restricted learner $RESTRICTED_USER does not exist in target"
         return 1
     fi
-    if [ "$uid" = "1000" ] || [ "$uid" = "0" ]; then
-        fail "Restricted learner $RESTRICTED_USER has forbidden uid $uid"
+    if [ "$RESTRICTED_USER" = "root" ] || ! is_normal_login_uid "$uid"; then
+        fail "Restricted learner $RESTRICTED_USER has forbidden/non-login uid $uid (must be a normal login uid >= 1000, not root/nobody)"
         return 1
     fi
-    log "PASS: restricted learner $RESTRICTED_USER exists with uid $uid (not 1000/root)"
+    if [ -n "${TARGET_UID:-}" ] && [ "$uid" -eq "$TARGET_UID" ]; then
+        fail "Restricted learner $RESTRICTED_USER uid $uid collides with admin account $TARGET_USER (uid $TARGET_UID)"
+        return 1
+    fi
+    if [ -n "${RESTRICTED_UID:-}" ] && [ "$uid" != "$RESTRICTED_UID" ]; then
+        fail "Restricted learner $RESTRICTED_USER uid changed from $RESTRICTED_UID to $uid during provisioning"
+        return 1
+    fi
+    log "PASS: restricted learner $RESTRICTED_USER exists with uid $uid (normal login uid >= 1000, distinct from admin $TARGET_USER uid ${TARGET_UID:-unknown} and root)"
 
     groups="$(chroot "$TARGET" id -nG "$RESTRICTED_USER" 2>/dev/null || true)"
     if printf ' %s ' "$groups" | grep -Eq " ($FORBIDDEN_GROUPS_ALT) "; then
@@ -1613,14 +1946,76 @@ verify_restricted_setup() {
     fi
 
     if [ -d "$TARGET/srv/shared/.comaps" ]; then
-        local comaps_user comaps_link comaps_sample comaps_rel
+        local comaps_user comaps_uid comaps_dest comaps_ver_dir comaps_ver comaps_map comaps_map_name
+        local comaps_link comaps_target comaps_sample comaps_rel
         for comaps_user in "$TARGET_USER" "$RESTRICTED_USER"; do
-            comaps_link="$(find "$TARGET/home/$comaps_user/.local/share/CoMaps" -maxdepth 1 -type l 2>/dev/null | sort | head -n 1)"
+            comaps_uid="$(chroot "$TARGET" id -u "$comaps_user" 2>/dev/null || true)"
+            if [ -z "$comaps_uid" ]; then
+                fail "Could not resolve uid for $comaps_user while verifying CoMaps setup"
+                return 1
+            fi
+            comaps_dest="$TARGET/home/$comaps_user/.local/share/CoMaps"
+            if [ ! -d "$comaps_dest" ] || [ -L "$comaps_dest" ]; then
+                fail "$comaps_user CoMaps data directory is missing or not a real directory: $comaps_dest"
+                return 1
+            fi
+            if [ "$(stat -c '%u' "$comaps_dest" 2>/dev/null || true)" != "$comaps_uid" ]; then
+                fail "$comaps_user CoMaps data directory $comaps_dest is not owned by uid $comaps_uid"
+                return 1
+            fi
+            if ! chroot "$TARGET" runuser -u "$comaps_user" -- test -w "/home/$comaps_user/.local/share/CoMaps" >>"$LOG" 2>&1; then
+                fail "$comaps_user cannot write its CoMaps data directory ~/.local/share/CoMaps"
+                return 1
+            fi
+            for comaps_ver_dir in "$TARGET/srv/shared/.comaps"/*/; do
+                [ -d "$comaps_ver_dir" ] || continue
+                comaps_ver_dir="${comaps_ver_dir%/}"
+                comaps_ver="${comaps_ver_dir##*/}"
+                if [ ! -d "$comaps_dest/$comaps_ver" ] || [ -L "$comaps_dest/$comaps_ver" ]; then
+                    fail "$comaps_user CoMaps map version $comaps_ver is not a real per-user directory (missing or symlink: $comaps_dest/$comaps_ver)"
+                    return 1
+                fi
+                if ! chroot "$TARGET" runuser -u "$comaps_user" -- test -w "/home/$comaps_user/.local/share/CoMaps/$comaps_ver" >>"$LOG" 2>&1; then
+                    fail "$comaps_user cannot write its CoMaps map version directory ~/.local/share/CoMaps/$comaps_ver"
+                    return 1
+                fi
+                for comaps_map in "$comaps_ver_dir"/*; do
+                    [ -f "$comaps_map" ] || continue
+                    comaps_map_name="${comaps_map##*/}"
+                    comaps_link="$comaps_dest/$comaps_ver/$comaps_map_name"
+                    if [ ! -e "$comaps_link" ] && [ ! -L "$comaps_link" ]; then
+                        fail "$comaps_user is missing CoMaps map entry ~/.local/share/CoMaps/$comaps_ver/$comaps_map_name"
+                        return 1
+                    fi
+                    if [ -L "$comaps_link" ]; then
+                        comaps_target="$(readlink "$comaps_link" 2>/dev/null || true)"
+                        case "$comaps_target" in
+                            "/srv/shared/.comaps/$comaps_ver/$comaps_map_name") ;;
+                            *)
+                                fail "$comaps_user CoMaps map link $comaps_link points to unexpected target: ${comaps_target:-<empty>}"
+                                return 1
+                                ;;
+                        esac
+                    fi
+                done
+            done
+            if [ -f "$TARGET/srv/shared/.comaps/countries.txt" ]; then
+                if [ ! -f "$comaps_dest/countries.txt" ] || [ -L "$comaps_dest/countries.txt" ]; then
+                    fail "$comaps_user countries.txt is missing or still a symlink (must be a per-user writable copy): $comaps_dest/countries.txt"
+                    return 1
+                fi
+                if ! chroot "$TARGET" runuser -u "$comaps_user" -- test -w "/home/$comaps_user/.local/share/CoMaps/countries.txt" >>"$LOG" 2>&1; then
+                    fail "$comaps_user cannot write its CoMaps copy of countries.txt"
+                    return 1
+                fi
+            fi
+            comaps_link="$(find "$comaps_dest" -mindepth 1 -type l 2>/dev/null | sort | head -n 1)"
             if [ -z "$comaps_link" ]; then
                 fail "$comaps_user has no CoMaps map symlinks under ~/.local/share/CoMaps"
                 return 1
             fi
-            case "$(readlink "$comaps_link" 2>/dev/null || true)" in
+            comaps_target="$(readlink "$comaps_link" 2>/dev/null || true)"
+            case "$comaps_target" in
                 /srv/shared/.comaps/*) ;;
                 *)
                     fail "$comaps_user CoMaps link $comaps_link does not point into /srv/shared/.comaps"
@@ -1628,7 +2023,7 @@ verify_restricted_setup() {
                     ;;
             esac
         done
-        log "PASS: both accounts have CoMaps map symlinks into /srv/shared/.comaps"
+        log "PASS: both accounts have writable CoMaps data/version dirs, per-user countries.txt and per-map symlinks into /srv/shared/.comaps"
         comaps_sample="$(find "$TARGET/srv/shared/.comaps" -type f -name '*.mwm' 2>/dev/null | sort | head -n 1)"
         if [ -n "$comaps_sample" ]; then
             comaps_rel="${comaps_sample#$TARGET}"
@@ -1640,7 +2035,7 @@ verify_restricted_setup() {
         fi
     fi
 
-    hard="$(chroot "$TARGET" repquota -u / 2>>"$LOG" | awk -v u="$RESTRICTED_USER" '$1==u {print $5; exit}' || true)"
+    hard="$(chroot "$TARGET" env LC_ALL=C repquota -u -v / 2>>"$LOG" | awk -v u="$RESTRICTED_USER" '$1==u {print $5; exit}' || true)"
     if [ -z "$hard" ] || ! [[ "$hard" =~ ^[0-9]+$ ]] || [ "$hard" -le 0 ]; then
         fail "Quota is not active for $RESTRICTED_USER (repquota hard limit '$hard')"
         return 1
@@ -1684,7 +2079,8 @@ install_first_boot_guides() {
     local learner_note="$res_home/README-welcome.txt"
     local lightdm_hint="$TARGET/etc/lightdm/lightdm.conf.d/90-edumintation-greeter-hint.conf"
 
-    if [ -z "${TARGET_USER:-}" ] || [ -z "${RESTRICTED_USER:-}" ] || [ -z "$res_uid" ] || [ -z "$res_gid" ]; then
+    if [ -z "${TARGET_USER:-}" ] || [ -z "${TARGET_UID:-}" ] || [ -z "${TARGET_GID:-}" ] \
+       || [ -z "${RESTRICTED_USER:-}" ] || [ -z "$res_uid" ] || [ -z "$res_gid" ]; then
         fail "Accounts not ready before creating first-boot guides"
         return 1
     fi
@@ -1739,7 +2135,7 @@ Setup report and warnings: ~/edumintation-setup-report.txt,
 Provisioning log:           /var/log/mint-autoinstall.log
 EOF
     chmod 0644 "$guide" || { fail "Could not chmod first-boot admin guide"; return 1; }
-    chown 1000:1000 "$guide" || { fail "Could not chown first-boot admin guide"; return 1; }
+    chown "$TARGET_UID:$TARGET_GID" "$guide" || { fail "Could not chown first-boot admin guide"; return 1; }
 
     cat > "$launcher" <<EOF || { fail "Could not write First Steps desktop launcher"; return 1; }
 [Desktop Entry]
@@ -1754,7 +2150,7 @@ Categories=Utility;
 StartupNotify=true
 EOF
     chmod 0755 "$launcher" || { fail "Could not chmod First Steps desktop launcher"; return 1; }
-    chown 1000:1000 "$launcher" || { fail "Could not chown First Steps desktop launcher"; return 1; }
+    chown "$TARGET_UID:$TARGET_GID" "$launcher" || { fail "Could not chown First Steps desktop launcher"; return 1; }
     timeout 5 chroot "$TARGET" runuser -u "$TARGET_USER" -- \
         gio set "/home/$TARGET_USER/Desktop/First Steps.desktop" metadata::trusted true >>"$LOG" 2>&1 \
         || log "NOTE: could not mark First Steps.desktop trusted via gio (executable bit is set)"
@@ -1807,7 +2203,7 @@ write_setup_report() {
     local warnings_file="$admin_home/first-boot-warnings.txt"
     local pass_lines="" warn_lines="" generated hostname=""
 
-    if [ -z "${TARGET_USER:-}" ] || [ -z "${RESTRICTED_USER:-}" ]; then
+    if [ -z "${TARGET_USER:-}" ] || [ -z "${TARGET_UID:-}" ] || [ -z "${TARGET_GID:-}" ] || [ -z "${RESTRICTED_USER:-}" ]; then
         fail "Accounts not ready before writing setup report"
         return 1
     fi
@@ -1849,7 +2245,7 @@ write_setup_report() {
         printf '  - If network is missing: sudo /usr/local/bin/mint-driver-check.sh --install\n'
     } > "$report" || { fail "Could not write setup report $report"; return 1; }
     chmod 0644 "$report" || { fail "Could not chmod setup report"; return 1; }
-    chown 1000:1000 "$report" || { fail "Could not chown setup report"; return 1; }
+    chown "$TARGET_UID:$TARGET_GID" "$report" || { fail "Could not chown setup report"; return 1; }
 
     {
         printf 'First-boot warnings\n'
@@ -1864,7 +2260,7 @@ write_setup_report() {
         printf 'Log: /var/log/mint-autoinstall.log\n'
     } > "$warnings_file" || { fail "Could not write first-boot warnings file $warnings_file"; return 1; }
     chmod 0644 "$warnings_file" || { fail "Could not chmod first-boot warnings file"; return 1; }
-    chown 1000:1000 "$warnings_file" || { fail "Could not chown first-boot warnings file"; return 1; }
+    chown "$TARGET_UID:$TARGET_GID" "$warnings_file" || { fail "Could not chown first-boot warnings file"; return 1; }
 
     log "Wrote setup report and first-boot warnings summary for $TARGET_USER"
     return 0
@@ -1881,35 +2277,39 @@ verify_setup_report() {
     local res_uid="${RESTRICTED_UID:-}" res_gid="${RESTRICTED_GID:-}"
     local mode=""
 
+    if [ -z "${TARGET_UID:-}" ] || [ -z "${TARGET_GID:-}" ]; then
+        fail "Admin uid/gid not resolved before verifying setup report"
+        return 1
+    fi
     if [ ! -f "$report" ]; then
         fail "Setup report missing at $report"
         return 1
     fi
     mode="$(stat -c '%u:%g %a' "$report" 2>/dev/null || true)"
-    if [ "$mode" != "1000:1000 644" ]; then
-        fail "Setup report $report ownership/mode is not 1000:1000 644 (got: ${mode:-unknown})"
+    if [ "$mode" != "$TARGET_UID:$TARGET_GID 644" ]; then
+        fail "Setup report $report ownership/mode is not $TARGET_UID:$TARGET_GID 644 (got: ${mode:-unknown})"
         return 1
     fi
     if ! grep -q '/var/log/mint-autoinstall.log' "$report" 2>/dev/null; then
         fail "Setup report $report does not mention /var/log/mint-autoinstall.log"
         return 1
     fi
-    log "PASS: setup report present at /home/$TARGET_USER/edumintation-setup-report.txt (1000:1000 0644)"
+    log "PASS: setup report present at /home/$TARGET_USER/edumintation-setup-report.txt ($TARGET_UID:$TARGET_GID 0644)"
 
     if [ ! -f "$warnings_file" ] || [ "$(stat -c '%a' "$warnings_file" 2>/dev/null || true)" != "644" ] \
-       || [ "$(stat -c '%u:%g' "$warnings_file" 2>/dev/null || true)" != "1000:1000" ]; then
+       || [ "$(stat -c '%u:%g' "$warnings_file" 2>/dev/null || true)" != "$TARGET_UID:$TARGET_GID" ]; then
         fail "First-boot warnings summary missing or wrong mode/owner: $warnings_file"
         return 1
     fi
-    log "PASS: first-boot warnings summary present at /home/$TARGET_USER/first-boot-warnings.txt (1000:1000 0644)"
+    log "PASS: first-boot warnings summary present at /home/$TARGET_USER/first-boot-warnings.txt ($TARGET_UID:$TARGET_GID 0644)"
 
     if [ ! -f "$guide" ] || [ ! -f "$launcher" ] || [ ! -x "$helper" ]; then
         fail "First-boot admin guide, launcher or helper is missing ($guide / $launcher / $helper)"
         return 1
     fi
     mode="$(stat -c '%u:%g %a' "$launcher" 2>/dev/null || true)"
-    if [ "$mode" != "1000:1000 755" ]; then
-        fail "First Steps desktop launcher ownership/mode is not 1000:1000 755 (got: ${mode:-unknown})"
+    if [ "$mode" != "$TARGET_UID:$TARGET_GID 755" ]; then
+        fail "First Steps desktop launcher ownership/mode is not $TARGET_UID:$TARGET_GID 755 (got: ${mode:-unknown})"
         return 1
     fi
     if ! grep -q 'Timekpr-nExT Control Panel' "$guide" 2>/dev/null \
@@ -2024,12 +2424,12 @@ COMAPS_DESKTOP
             fail "Group 'shared' not found in target; cannot share CoMaps maps"
             return 1
         fi
-        log "Installing CoMaps maps once at /srv/shared/.comaps and symlinking both accounts"
+        log "Installing CoMaps maps once at /srv/shared/.comaps (per-user writable dirs, per-map symlinks)"
         mkdir -p "$shared_comaps" || { fail "Could not create $shared_comaps"; return 1; }
         cp -a "$mapdir/." "$shared_comaps/" >>"$LOG" 2>&1 \
             || { fail "Could not copy maps from $mapdir to $shared_comaps"; return 1; }
-        chown -R "1000:$shared_gid" "$shared_comaps" >>"$LOG" 2>&1 \
-            || { fail "Could not chown $shared_comaps to 1000:shared"; return 1; }
+        chown -R "$TARGET_UID:$shared_gid" "$shared_comaps" >>"$LOG" 2>&1 \
+            || { fail "Could not chown $shared_comaps to $TARGET_UID:shared"; return 1; }
         find "$shared_comaps" -type d -exec chmod 2750 {} + \
             || { fail "Could not chmod directories in $shared_comaps"; return 1; }
         find "$shared_comaps" -type f -exec chmod 0640 {} + \
@@ -2039,7 +2439,8 @@ COMAPS_DESKTOP
             return 1
         fi
         link_comaps_maps() {
-            local user="$1" uid="$2" gid="$3" home dest entry name linked=0
+            local user="$1" uid="$2" gid="$3" home dest entry name child cname target
+            local linked=0 copied=0
             home="$TARGET/home/$user"
             dest="$home/.local/share/CoMaps"
             install -d -o "$uid" -g "$gid" -m 0755 \
@@ -2048,17 +2449,49 @@ COMAPS_DESKTOP
             for entry in "$shared_comaps"/*; do
                 [ -e "$entry" ] || continue
                 name="$(basename "$entry")"
-                rm -rf -- "$dest/$name" >>"$LOG" 2>&1 \
-                    || { fail "Could not replace $dest/$name"; return 1; }
-                ln -s "/srv/shared/.comaps/$name" "$dest/$name" \
-                    || { fail "Could not symlink $dest/$name"; return 1; }
-                chown -h "$uid:$gid" "$dest/$name" >>"$LOG" 2>&1 || true
-                linked=$((linked + 1))
+                if [ -d "$entry" ]; then
+                    # Per-user writable version directory. CoMaps downloads new
+                    # and updated maps into it, so the preloaded shared maps
+                    # are symlinked file-by-file and never written through.
+                    if [ -L "$dest/$name" ] || { [ -e "$dest/$name" ] && [ ! -d "$dest/$name" ]; }; then
+                        rm -rf -- "$dest/$name" >>"$LOG" 2>&1 \
+                            || { fail "Could not replace non-directory $dest/$name"; return 1; }
+                    fi
+                    install -d -o "$uid" -g "$gid" -m 0755 "$dest/$name" \
+                        || { fail "Could not create per-user CoMaps directory $dest/$name"; return 1; }
+                    chown "$uid:$gid" "$dest/$name" >>"$LOG" 2>&1 || true
+                    for child in "$entry"/*; do
+                        [ -e "$child" ] || continue
+                        [ -d "$child" ] && continue
+                        cname="$(basename "$child")"
+                        target="$dest/$name/$cname"
+                        if [ -e "$target" ] || [ -L "$target" ]; then
+                            continue
+                        fi
+                        ln -s "/srv/shared/.comaps/$name/$cname" "$target" \
+                            || { fail "Could not symlink $target"; return 1; }
+                        chown -h "$uid:$gid" "$target" >>"$LOG" 2>&1 || true
+                        linked=$((linked + 1))
+                    done
+                else
+                    # Per-user writable copy (e.g. countries.txt). CoMaps
+                    # rewrites this file in WritableDir, so a symlink into the
+                    # read-only shared tree would fail or be replaced.
+                    rm -f -- "$dest/$name" >>"$LOG" 2>&1 \
+                        || { fail "Could not replace $dest/$name"; return 1; }
+                    cp -f -- "$entry" "$dest/$name" >>"$LOG" 2>&1 \
+                        || { fail "Could not copy $name into $dest"; return 1; }
+                    chown "$uid:$gid" "$dest/$name" >>"$LOG" 2>&1 \
+                        || { fail "Could not chown $dest/$name"; return 1; }
+                    chmod 0644 "$dest/$name" \
+                        || { fail "Could not chmod $dest/$name"; return 1; }
+                    copied=$((copied + 1))
+                fi
             done
-            log "Linked $linked CoMaps map entr(y/ies) into $dest -> /srv/shared/.comaps"
+            log "Prepared CoMaps data for $user at $dest: $linked map symlink(s), $copied writable copy/copies"
             return 0
         }
-        link_comaps_maps "$TARGET_USER" 1000 1000 || return 1
+        link_comaps_maps "$TARGET_USER" "$TARGET_UID" "$TARGET_GID" || return 1
         if [ -n "${RESTRICTED_USER:-}" ] && [ -n "${RESTRICTED_UID:-}" ] && [ -n "${RESTRICTED_GID:-}" ]; then
             link_comaps_maps "$RESTRICTED_USER" "$RESTRICTED_UID" "$RESTRICTED_GID" || return 1
         fi
@@ -2097,7 +2530,7 @@ RECOLL_CONF
     fi
     chmod 0700 "$confdir" 2>/dev/null || true
     chmod 0644 "$conffile" 2>/dev/null || true
-    run_cmd chown -R 1000:1000 "$home/Documents" "$home/Downloads" "$home/Desktop" "$confdir" || { fail "Could not chown Recoll/home folders to 1000:1000"; return 1; }
+    run_cmd chown -R "$TARGET_UID:$TARGET_GID" "$home/Documents" "$home/Downloads" "$home/Desktop" "$confdir" || { fail "Could not chown Recoll/home folders to $TARGET_UID:$TARGET_GID"; return 1; }
     return 0
 }
 
@@ -2674,13 +3107,14 @@ attempt() {
     mount_mint_data || return 1
 
     if ! TARGET_USER="$(find_target_user)"; then
-        fail "Could not determine target user: no uid 1000 account in $TARGET/etc/passwd and debconf passwd/username unavailable"
+        fail "Could not determine target admin user: no normal login (uid >= 1000) account inferable from $TARGET/etc/passwd and debconf passwd/username unavailable"
         return 1
     fi
     log "Target user: $TARGET_USER"
+    resolve_target_user_ids || return 1
     if [ ! -d "$TARGET/home/$TARGET_USER" ]; then
         mkdir -p "$TARGET/home/$TARGET_USER" || { fail "Could not create /home/$TARGET_USER"; return 1; }
-        chown 1000:1000 "$TARGET/home/$TARGET_USER" >>"$LOG" 2>&1 || true
+        chown "$TARGET_UID:$TARGET_GID" "$TARGET/home/$TARGET_USER" >>"$LOG" 2>&1 || true
     fi
 
     copy_user_files || return 1
@@ -2689,7 +3123,7 @@ attempt() {
     create_restricted_user || return 1
 
     # Harden the admin home after user files are copied/chowned.
-    chown 1000:1000 "$TARGET/home/$TARGET_USER" >>"$LOG" 2>&1 || { fail "Could not chown /home/$TARGET_USER to 1000:1000"; return 1; }
+    chown "$TARGET_UID:$TARGET_GID" "$TARGET/home/$TARGET_USER" >>"$LOG" 2>&1 || { fail "Could not chown /home/$TARGET_USER to $TARGET_UID:$TARGET_GID"; return 1; }
     chmod 0700 "$TARGET/home/$TARGET_USER" || { fail "Could not chmod 0700 /home/$TARGET_USER"; return 1; }
     log "Admin home /home/$TARGET_USER set to mode 0700"
 
@@ -2988,6 +3422,7 @@ show_success_and_reboot() {
 }
 
 main() {
+    PROVISIONING_MAIN_ACTIVE=1
     init_log
     disable_ubiquity_reboot
     log "=== Mint auto-install provisioning started (log: $LOG) ==="
@@ -2995,7 +3430,10 @@ main() {
 
     while :; do
         FAIL_REASON=""
+        OUTCOME_UI_REACHED=0
+        EARLY_ERR_CONTEXT=""
         if attempt; then
+            OUTCOME_UI_REACHED=1
             log "=== Provisioning succeeded ==="
             cleanup_env
             # Delete the restricted-learner credentials only after a successful
@@ -3005,6 +3443,7 @@ main() {
             return 0
         fi
         [ -n "$FAIL_REASON" ] || FAIL_REASON="Unknown error during provisioning"
+        OUTCOME_UI_REACHED=1
         log "Provisioning attempt failed: $FAIL_REASON"
         cleanup_env
         if ! show_failure_loop "$FAIL_REASON"; then
@@ -3018,14 +3457,71 @@ main() {
     done
 }
 
-# Restore network APT sources if interrupted while they are backed up.
-# restore_network_sources is idempotent and cleanup_env removes the backup on
-# the normal path, so the trap is a no-op after a normal cleanup. Re-raise the
-# original exit status: a bare `restore_network_sources || true` as the last
-# trap command would make a successful run exit 1 when there is nothing to
-# restore.
-trap 'rc=$?; progress_close 2>/dev/null || true; restore_network_sources || true; exit "$rc"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# Show a visible error when provisioning exits before reaching its normal
+# success/failure UI (Ubiquity ignores success_command's exit status).
+show_early_failure_notice() {
+    local rc="${1:-1}" detail="${2:-}" msg="" escaped=""
+
+    if [ "${EARLY_ERROR_NOTICE_SHOWN:-0}" = "1" ]; then
+        return 0
+    fi
+    EARLY_ERROR_NOTICE_SHOWN=1
+    detail="${detail:-unexpected exit before provisioning finished (rc=$rc)}"
+    msg="Offline provisioning stopped unexpectedly before its success/failure screen."
+    msg="${msg}"$'\n\n'"${detail}"
+    if [ -n "${EARLY_ERR_CONTEXT:-}" ]; then
+        msg="${msg}"$'\n\n'"Last error: ${EARLY_ERR_CONTEXT}"
+    fi
+    msg="${msg}"$'\n\n'"Log: ${LOG}"
+    log "EARLY FAILURE NOTICE: $detail (rc=$rc)${EARLY_ERR_CONTEXT:+; $EARLY_ERR_CONTEXT}"
+    disable_ubiquity_reboot 2>/dev/null || true
+
+    if command -v zenity >/dev/null 2>&1 && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+        escaped="$(escape_pango "$msg")"
+        timeout 60 zenity --error --title "Provisioning Failed" --width 660 \
+            --text "$escaped" </dev/null >>"$LOG" 2>&1 || true
+    elif command -v whiptail >/dev/null 2>&1 && [ -t 0 ] && [ -t 1 ]; then
+        timeout 60 whiptail --title "Provisioning Failed" --msgbox "$msg" 20 78 || true
+    elif [ -t 2 ]; then
+        printf '\nProvisioning failed unexpectedly: %s\nLog: %s\n' "$detail" "$LOG" >&2
+    fi
+    return 0
+}
+
+cleanup_and_exit() {
+    local rc="${1:-1}" reason="${2:-}"
+    # Clear handlers first so repeated exit/signal delivery cannot recurse.
+    trap - EXIT INT TERM
+    cleanup_env 2>/dev/null || true
+    restore_network_sources 2>/dev/null || true
+    if [ "${PROVISIONING_MAIN_ACTIVE:-0}" = "1" ] && [ "${OUTCOME_UI_REACHED:-0}" != "1" ]; then
+        show_early_failure_notice "$rc" "$reason" 2>/dev/null || true
+    fi
+    exit "$rc"
+}
+
+early_err_trap() {
+    local rc="${1:-$?}"
+    if [ "${OUTCOME_UI_REACHED:-0}" != "1" ] && [ -z "${EARLY_ERR_CONTEXT:-}" ]; then
+        EARLY_ERR_CONTEXT="unhandled command failed (rc=$rc)"
+    fi
+    return 0
+}
+
+on_exit_trap() {
+    local rc=$?
+    cleanup_and_exit "$rc" "${FAIL_REASON:-provisioning exited unexpectedly (rc=$rc)}"
+}
+on_int_trap() { cleanup_and_exit 130 "provisioning interrupted by SIGINT"; }
+on_term_trap() { cleanup_and_exit 143 "provisioning interrupted by SIGTERM"; }
+
+# Restore network APT sources and clean mounts/binds on every exit, including
+# INT/TERM and unexpected early exits. cleanup_and_exit preserves the original
+# exit status and only shows the early error dialog when the normal failure UI
+# was never reached (avoiding duplicate dialogs on handled failures/stops).
+trap 'early_err_trap "$?"' ERR
+trap 'on_exit_trap' EXIT
+trap 'on_int_trap' INT
+trap 'on_term_trap' TERM
 
 main "$@"

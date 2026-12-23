@@ -224,9 +224,7 @@ the retained artifact, and needs neither the original stick nor a build host.
 Every stick written by the replicator repeats this contract on the next
 machine.
 
-Stick sizing: ISO partition ~2.9 GiB + `MINT_DATA` ~4.8 GB (ISO file 3.09 GB +
-payload ~1.7 GB) means a 16 GB stick is the floor; the chooser and
-`write-usb.sh` pre-flight refuse a target too small for ISO + payload + 128 MiB.
+Stick sizing: measured payload is ~2.3 GiB (~2.45 GB), so ISO partition ~2.9 GiB + `MINT_DATA` (ISO file ~3.1 GB + payload ~2.3 GiB) + 128 MiB margin gives a computed minimum of ~8.8 GB (~8.2 GiB) with the full payload; a 16 GB stick is the practical recommendation. The chooser and `write-usb.sh` pre-flight refuse a target too small for ISO + payload + 128 MiB.
 
 ### 4. Inputs and interface
 
@@ -254,7 +252,7 @@ Extra packages found on this machine (not in the base install)
   [ ] kicad            1.1 GB  ...
 Hardware drivers/firmware (installed on this machine)
   [x] nvidia-driver-550 480 MB  NVIDIA driver
-Space: ISO 3.1 GB + base payload 1.7 GB + selected 1.6 GB +
+Space: ISO 3.1 GB + base payload 2.3 GB + selected 1.6 GB +
        shared 0.4 GB + files 0.0 GB  <= stick 16 GB
 ```
 
@@ -270,8 +268,11 @@ Space: ISO 3.1 GB + base payload 1.7 GB + selected 1.6 GB +
 - `files/`: not copied by default. Prompt "Copy a folder into the admin home?"
   plus repeatable `--files DIR` for unattended use; copies the *contents* of
   DIR into `<payload>/files/` (which `provision.sh` copies into the admin
-  home), dereferencing symlinks, with a warning listing dotfiles like `.ssh`,
-  `.gnupg`. The user can still drop files onto `MINT_DATA/files/` by hand later.
+  home); symlinks are allowed and dereferenced to regular files/directories
+  with a visible warning listing the count and sample target paths (broken
+  symlinks, symlink loops, and links or direct entries to special files are
+  refused) alongside a warning listing dotfiles like `.ssh`, `.gnupg`. Dry-run
+  and size checks follow symlinks. The user can still drop files onto `MINT_DATA/files/` by hand later.
 
 ### 6. Writing the stick
 
@@ -399,8 +400,9 @@ is never modified (D2); freshness arrives through the payload.
   as overrides (section 1), so the guard and drift report reflect the versions
   the stick actually deploys.
 - Size/budget: compute the set and its size at build time; include it in the
-  chooser/stick size budget (16 GB is still the floor for the current ~0.8 GB
-  worst case).
+  chooser/stick size budget (16 GB stick remains the practical recommendation
+  for the current ~0.8 GB worst case; the writer enforces the computed
+  minimum).
 
 ### 11. What's left to the builder
 
@@ -427,5 +429,22 @@ work when whiptail/dialog is missing).
   POSIX execute bit.
 - `refresh-payload.sh --update-base` takes an `--iso PATH` (env `ISO`) for the
   ISO manifest, writes `payload/base-updates.tsv` (`name<TAB>version<TAB>sha256`),
-  drops superseded same-package debs, and excludes the kernel/boot-chain
-  patterns listed in section 10.
+  drops superseded same-package debs after a validated index rebuild, and
+  excludes the kernel/boot-chain patterns listed in section 10.
+- Current safety hardening (2026-12-21): `write-usb.sh` and real
+  `sync-to-stick.sh` runs serialize on a cross-process directory `flock` on
+  `/run/lock` (`EDUMINTATION_USB_LOCK_DIR` override; legacy
+  `EDUMINTATION_USB_LOCK` accepted; `/tmp` fallback if `/run/lock` is missing;
+  the replicator delegates to `write-usb.sh`). Device identity (canonical path, major:minor, model, serial,
+  WWN/by-id, size) is captured and re-verified after prompts/wait and before
+  every destructive step; the replicator confirmation shows model/serial/size
+  and revalidates before calling `write-usb.sh`. Symlinks in `/srv/shared`,
+  `payload/shared`, `--files` dirs, `--deb`/`--deb-dir` sources, app inputs and
+  staged payload inputs are allowed and dereferenced (`rsync -L`/`cp -L`
+  semantics) to regular files/directories with a visible warning listing the
+  count and sample target paths; broken links, symlink loops, and links or
+  direct entries to special files (FIFOs/devices/sockets) are refused, and
+  dry-run/size checks follow symlinks. Repacked debs
+  additionally require control maintainer scripts/triggers/shlibs byte-identical
+  to `/var/lib/dpkg/info/<pkg>.<script>` and symlink targets matching installed
+  links and confined to system prefixes.

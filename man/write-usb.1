@@ -1,4 +1,4 @@
-.TH WRITE-USB 1 "2026-12-17" "Edumintation" "Mint Autoinstaller Manual"
+.TH WRITE-USB 1 "2026-12-21" "Edumintation" "Mint Autoinstaller Manual"
 .SH NAME
 write\-usb.sh \- write the remastered ISO to a USB stick and create a MINT_DATA partition
 .SH SYNOPSIS
@@ -66,10 +66,36 @@ post\-write verify the copied ISO size,
 required app dirs and tools, then unmount.
 .PP
 The target must hold the ISO partitions plus the payload, the ISO file copy
-(~3.1 GB) in
+in
 .BR MINT_DATA ,
-and a 128 MiB margin; a 16 GB stick is the practical floor. The script
-refuses a smaller device before any write.
+and a 128 MiB margin; the minimum size is computed dynamically from the ISO
+and payload (measured about 9.0 GB / 8.4 GiB with the full payload; a 16 GB
+stick is the practical recommendation). The script refuses a smaller device
+before any write.
+.PP
+Device identity (canonical path, major:minor, model, serial, WWN/by\-id, size)
+is captured at validation and re\-verified after the interactive prompt/wait
+and before every destructive step (dd, partition\-table update,
+.BR mkfs.vfat ,
+mount/copy). Symlinks anywhere in the payload/shared/files inputs are allowed and
+dereferenced to regular files/directories with a warning listing the count and
+sample target paths (broken links, symlink loops, and links or direct entries to
+special files such as FIFOs/devices/sockets are refused; size checks follow
+symlinks).
+Writers are serialized by a cross\-process
+.B flock
+on the
+.I /run/lock
+directory inode
+(environment
+.B EDUMINTATION_USB_LOCK_DIR
+overrides the directory; legacy
+.B EDUMINTATION_USB_LOCK
+accepted; fallback
+.I /tmp
+when
+.I /run/lock
+is missing).
 .PP
 .B \-\-device
 is required. On a TTY, without
@@ -134,6 +160,19 @@ is not given.
 Payload directory when
 .B \-\-payload
 is not given.
+.TP
+.BR PRESEED_DIR " (default: " "<repo>/preseed" ")"
+Preseed directory checked for stale\-artifact warnings.
+.TP
+.B EDUMINTATION_USB_LOCK_DIR
+Optional override for the directory whose inode is
+.BR flock ed
+as the cross\-process USB writer lock (default
+.IR /run/lock ).
+.TP
+.B EDUMINTATION_USB_LOCK
+Legacy alias: accepts either a directory to lock or a lock\-file path, in
+which case the file's parent directory is locked.
 .SH SAFETY
 This script is destructive: it erases the whole target device, including every
 existing partition and any existing
@@ -175,16 +214,22 @@ the target is a removable or USB device (checked with
 .BR lsblk );
 .IP \(bu 2
 the target does not host the running root filesystem, has no mounted
-the target does not host the running root filesystem, has no mounted
 filesystems, is not in use as swap, and has no layered block devices or
 active holders (LVM, dm\-crypt, MD RAID, multipath; checked even when
 unmounted);
+.IP \(bu 2
+the device's canonical path, major:minor, model, serial, WWN/by\-id and size
+have not changed, it has not become read\-only/mounted/partitioned/held, and
+the payload tree has no broken symlinks, symlink loops, or links/direct
+entries to special files (ordinary symlinks are dereferenced with a warning
+when copying);
 .IP \(bu 2
 the ISO exists, is at least 1 MiB, and has a parseable hybrid partition table;
 .IP \(bu 2
 the device is large enough for the ISO plus the
 .B MINT_DATA
-partition;
+partition (computed minimum includes ISO partitions + payload + ISO copy +
+128 MiB margin);
 .IP \(bu 2
 the payload directory exists unless
 .B \-\-no\-copy
@@ -234,8 +279,10 @@ Stick written successfully, or help shown (or usage printed with no arguments).
 .TP
 .B 1
 Error: not root, missing required tool, device rejected by a safety check,
-device too small for ISO + payload + ISO copy + margin, ISO or payload
-invalid, or a write/format/copy step failed.
+device identity/state changed before a destructive step, another writer holds
+the USB lock, a broken symlink, symlink loop, or special file link/entry in
+payload inputs, device too small for ISO + payload + ISO copy + margin, ISO or payload invalid, or a
+write/format/copy step failed.
 .TP
 .B 2
 Refused because

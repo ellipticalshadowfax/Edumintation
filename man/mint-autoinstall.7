@@ -1,4 +1,4 @@
-.TH MINT-AUTOINSTALL 7 "2026-12-17" "Edumintation" "Mint Autoinstaller Manual"
+.TH MINT-AUTOINSTALL 7 "2026-12-21" "Edumintation" "Mint Autoinstaller Manual"
 .SH NAME
 mint\-autoinstall \- unattended Linux Mint 22.3 install flow, logs, and offline recovery
 .SH DESCRIPTION
@@ -31,14 +31,48 @@ The install runs as three stages, driven by the Ubiquity seed
 run from the seed's
 .B partman/early_command
 in the live session).
-It lists internal disks (excluding the live boot device and USB/removable
-media) with device, size, bus, model, serial/WWN and empty-vs-dirty state;
-refuses disks smaller than 8 GiB and warns (with confirmation) for 8-16 GiB
-(16 GB+ recommended); requires selecting one disk and confirming erase;
-warns non\-blocking if an Ethernet/Wi\-Fi device has no kernel driver; and
-collects machine details in two zenity forms (admin account first, then the
-restricted learner account). Validation preserves non\-secret fields and
-clears only failed password fields; a final review screen shows the target
+Before any disk selection or erase it runs a read\-only
+.B MINT_DATA
+payload preflight: locates the FAT32 partition labelled
+.B MINT_DATA
+(via
+.IR /dev/disk/by\-label ,
+then
+.B blkid
+/
+.BR lsblk ),
+mounts it read\-only, checks
+.I debs/Packages\.gz
+is non\-empty and passes
+.BR "gzip \-t" ,
+required app payloads
+.RI ( apps/verdad ,
+.IR apps/freecad ,
+.I apps/prusaslicer
+with non\-empty AppImages and
+.I apps/calibre
+with a non\-empty tarball), and
+.IR ISO/*\.iso ;
+on failure it shows a zenity error and aborts before any disk or partition is
+touched. It lists internal disks (excluding the live boot device and
+USB/removable media) with device, size, bus, model, serial/WWN and
+empty\-vs\-dirty state; hard\-refuses unknown size and disks smaller than
+8 GiB (the base installed filesystem from
+.I /casper/filesystem\.size
+is 8,354,459,648 bytes, about 7.78 GiB); for 8\-16 GiB it warns clearly that
+the base OS may proceed but offline payload/provisioning/cloning need more
+(~16 GB+ recommended) and requires explicit confirmation. It warns
+non\-blocking if an Ethernet/Wi\-Fi device has no kernel driver and collects
+machine details in two zenity forms (admin account first, then the restricted
+learner account). Debconf reads use the inherited confmodule channel or
+.B debconf\-communicate
+safely (never a shell
+.B /bin/debconf\-get
+echo); logs/temp files are private
+.B mktemp
+files (a 0700 directory with a 0600 log file), and error dialogs show the
+actual log path. Validation preserves non\-secret
+fields and clears only failed «redacted:secret-source» fields; a final review screen shows the target
 disk model/size/serial, hostname, full name and both usernames with
 .B Start install
 /
@@ -50,7 +84,7 @@ debconf, including
 and
 .BR grub\-installer/bootdev ,
 and writes the restricted learner's credentials to
-.IR /run/mint-autoinstall/second-user
+.IR /run/mint-autoinstall/second\-user
 (mode 0600, root\-only tmpfs). Cancel stops Ubiquity/partman without
 partitioning. Failures before writing answers stop the install before any disk
 is modified.
@@ -71,14 +105,35 @@ It runs in the live environment as root and works only from the
 .B MINT_DATA
 partition on the stick: local APT repository and packages (including any
 build\-time base upgrades listed in
-.IR base\-updates.tsv ),
+.IR base\-updates\.tsv ;
+the main install uses
+.B \-\-no\-remove
+and aborts if removals are proposed),
 apps, files, shared folder, restricted learner (GECOS/display name
 .BR "Restricted Learner" ),
 permissions, quota, Timekpr\-nExT, first\-boot guides/reports, and
-verification. A zenity progress dialog shows phases with a
+verification. The restricted\-learner marker
+.I /etc/mint\-restricted\-user
+is written before
+.B useradd
+and reconciled on retry (foreign existing accounts are still refused); quota
+setup is idempotent (already\-enabled quotas are skipped and an
+.B EBUSY
+from
+.B quotaon
+is tolerated once quotas are on); usage parsing uses
+.B quota \-w \-v \-\-hide\-device \-\-show\-mountpoint
+with
+.B repquota \-u \-v
+fallback so zero\-usage users work; the admin/restricted UID and GID are
+resolved dynamically rather than assuming 1000/1001. INT/TERM/EXIT traps
+restore network APT sources, unmount binds/\fIMINT_DATA\fR and clean temporary
+state. A zenity progress dialog shows phases with a
 .B "Keep the USB stick inserted"
-notice (phase changes are also logged if zenity/display is unavailable). It
-retains the deployed ISO, payload, tools (including
+notice (phase changes are also logged if zenity/display is unavailable). If
+provisioning exits unexpectedly before its normal failure UI, an
+early\-failure notice dialog is shown. It retains the deployed ISO, payload,
+tools (including
 .I edumintation\.sh
 when present) and package baseline at
 .I /var/lib/edumintation/
@@ -90,8 +145,17 @@ It is idempotent and re\-runnable against an existing
 The seed forces
 .B ubiquity/reboot
 false (\fBubiquity ubiquity/reboot boolean false\fR) and provisioning refuses
-to return to an automatic Ubiquity reboot. On success it shows a completion
-dialog telling the operator to
+to return to an automatic Ubiquity reboot. Ubiquity ignores the exit status of
+.B success_command ,
+so the seed wraps
+.B provision.sh
+in a shell command that, on any non\-zero exit, writes
+.I /run/mint-autoinstall/provision\-failed
+(mode 0600), logs the failure to
+.I /dev/console
+and syslog, shows a zenity error when a display is available, and sleeps in a
+loop so Ubiquity cannot present the success screen or reboot. On success
+provisioning shows a completion dialog telling the operator to
 .B "Remove the USB stick, then reboot"
 (Reboot now / Stay live) and reboots explicitly only after confirmation. On
 failure it shows a single
@@ -126,11 +190,14 @@ on the installed system (it was written to
 while the target was mounted in the live session).
 .SH LOGS
 .TP
-.I /tmp/preinstall\.log
-Log of
+.I ${TMPDIR:\-/tmp}/mint\-preinstall\.XXXXXX/preinstall\.log\.XXXXXX
+Private
+.B mktemp
+log of
 .BR preinstall.sh
-in the live session. Created and truncated at the start of the pre\-install
-dialog, mode 0600. It is not copied to the installed system.
+in the live session: a 0700 temporary directory containing a 0600 log file.
+There is no fixed\-path preinstall log or form\-error file; error dialogs
+report the actual log path. It is not copied to the installed system.
 .TP
 .I /target/var/log/mint\-autoinstall\.log
 Log of
@@ -150,6 +217,14 @@ is not writable or
 .I /target
 is not mounted. The failure dialog reports the active log path and this
 fallback path.
+.TP
+.I /run/mint\-autoinstall/provision\-failed
+Failure marker (mode 0600) written by the seed's
+.B ubiquity/success_command
+wrapper when
+.B provision.sh
+exits non\-zero; the wrapper also logs to the console/syslog and blocks instead
+of returning to Ubiquity's success screen.
 .PP
 Provisioning lines are prefixed with a timestamp and
 .BR "[provision]" ;
@@ -182,8 +257,8 @@ Inspect the logs:
 .I /tmp/mint\-autoinstall\-fallback\.log
 if that path is missing) for the
 .B ERROR
-line, and
-.I /tmp/preinstall\.log
+line, and the private preinstall log path printed by its dialogs
+.RB ( ${TMPDIR:\-/tmp}/mint\-preinstall\.XXXXXX/preinstall\.log\.XXXXXX )
 if the failure involves disk or account answers. Check that the stick's
 .B MINT_DATA
 partition is present with
@@ -312,7 +387,7 @@ artifact from
 .B MINT_DATA
 to
 .I /target/var/lib/edumintation/
-(about 4\.8 GB, owned \fBroot:root\fR, mode \fBgo\-rwx\fR):
+(about 5.8 GB / 5.4 GiB, owned \fBroot:root\fR, mode \fBgo\-rwx\fR):
 .I iso/
 (retained ISO copies),
 .I payload/

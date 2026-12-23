@@ -29,11 +29,23 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 ISO="${ISO:-$PROJECT_DIR/out/linuxmint-22.3-autoinstall.iso}"
 PAYLOAD="${PAYLOAD:-$PROJECT_DIR/payload}"
+PRESEED_DIR="${PRESEED_DIR:-$PROJECT_DIR/preseed}"
 DEVICE=""
 YES=0
 COPY_PAYLOAD=1
 COPIED_REPLICATE=0
 COPIED_EDUMINTATION=0
+
+# Device identity captured at validation time and re-verified before every
+# destructive step (device nodes can be unplugged/re-enumerated while waiting
+# at a prompt or running preflight checks).
+DEV_BYTES=""
+DEV_MAJMIN=""
+DEV_MODEL=""
+DEV_SERIAL=""
+DEV_WWN=""
+DEV_BYID=""
+USB_LOCK_DIR=""
 
 usage() {
     cat <<EOF
@@ -70,6 +82,18 @@ Options:
 Environment overrides:
   ISO=...             Remastered ISO (default: <repo>/out/linuxmint-22.3-autoinstall.iso)
   PAYLOAD=...         Payload directory to copy (default: <repo>/payload)
+  PRESEED_DIR=...     Preseed directory checked for staleness against the ISO
+                      (default: <repo>/preseed)
+  EDUMINTATION_USB_LOCK_DIR=DIR
+                      Directory whose inode is flock(2)-locked read-only (fd 9,
+                      no lock file created) to serialize USB writers with
+                      sync-to-stick.sh (default: /run/lock; if /run/lock is
+                      missing the lock falls back to /tmp, which is shared with
+                      any other flock user of /tmp)
+  EDUMINTATION_USB_LOCK=DIR|PATH
+                      Legacy alias for EDUMINTATION_USB_LOCK_DIR: an existing
+                      directory is used directly; a legacy lock-file path uses
+                      its parent directory (no lock file is created either way)
 
 Without --device this script refuses to run. When stdin is not a TTY it also
 requires --yes; otherwise the device model/serial/size is shown and confirmed
@@ -127,6 +151,214 @@ device_holder_conflicts() {
     done
     printf '%s' "$conflicts"
     [ -n "$conflicts" ]
+}
+
+# Serialize writers across processes (write-usb.sh, sync-to-stick.sh, etc.).
+# The lock is flock(2) on a stable directory inode (default /run/lock), opened
+# read-only on fd 9: no lock file is created, truncated, written or chowned, so
+# an unprivileged process cannot unlink a separate lock inode out from under
+# root and there is no symlink/check-then-open race. Directory entries cannot
+# be removed while the directory itself is flocked, and both root and non-root
+# writers open the same inode. The fd stays open for the lifetime of the
+# process; validation and all destructive operations happen while it is held.
+# Fails fast if held.
+acquire_usb_lock() {
+    local dir="" legacy="" parent=""
+    command -v flock >/dev/null 2>&1 \
+        || die "flock is required for safe cross-process locking (install: sudo apt-get install util-linux)"
+    if [ -n "${EDUMINTATION_USB_LOCK_DIR:-}" ]; then
+        dir="$EDUMINTATION_USB_LOCK_DIR"
+        [ -d "$dir" ] || die "EDUMINTATION_USB_LOCK_DIR is not an existing directory: $dir"
+    elif [ -n "${EDUMINTATION_USB_LOCK:-}" ]; then
+        legacy="$EDUMINTATION_USB_LOCK"
+        if [ -d "$legacy" ]; then
+            dir="$legacy"
+        else
+            parent="$(dirname -- "$legacy")"
+            [ -d "$parent" ] || die "EDUMINTATION_USB_LOCK=$legacy is not a directory and its parent $parent is not a directory; set EDUMINTATION_USB_LOCK_DIR to an existing directory"
+            dir="$parent"
+            warn "EDUMINTATION_USB_LOCK=$legacy is a legacy lock-file path; locking its parent directory $dir instead (set EDUMINTATION_USB_LOCK_DIR to choose a directory)"
+        fi
+    else
+        dir="/run/lock"
+        if [ ! -d "$dir" ]; then
+            warn "lock directory /run/lock is missing; falling back to /tmp (shared with other flock users on this host)"
+            dir="/tmp"
+        fi
+    fi
+    { exec 9<"$dir"; } 2>/dev/null \
+        || die "cannot open lock directory $dir read-only for USB writer locking"
+    if ! flock -n 9; then
+        die "another Edumintation writer holds the USB lock on directory $dir; wait for it to finish and retry"
+    fi
+    USB_LOCK_DIR="$dir"
+    info "acquired USB writer lock on directory: $dir"
+}
+
+# List stable /dev/disk/by-id link names pointing at $device (if any).
+device_by_id_names() {
+    local device="$1" l target name
+    for l in /dev/disk/by-id/*; do
+        [ -L "$l" ] || continue
+        target="$(realpath -e -- "$l" 2>/dev/null || true)"
+        [ "$target" = "$device" ] || continue
+        name="${l##*/}"
+        printf '%s\n' "$name"
+    done | LC_ALL=C sort | tr '\n' ' '
+}
+
+capture_device_identity() {
+    DEV_MAJMIN="$(lsblk -dno MAJ:MIN "$DEVICE" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    [ -n "$DEV_MAJMIN" ] || die "cannot determine major:minor identity for $DEVICE"
+    DEV_MODEL="$(lsblk -dno MODEL "$DEVICE" 2>/dev/null | head -n 1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+    DEV_SERIAL="$(lsblk -dno SERIAL "$DEVICE" 2>/dev/null | head -n 1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+    DEV_WWN="$(lsblk -dno WWN "$DEVICE" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    DEV_BYID="$(device_by_id_names "$DEVICE")"
+}
+
+# Re-resolve and re-verify the exact device identity captured earlier, plus
+# mounted/holder/swap/read-only state, before any destructive step.
+verify_device_identity() {
+    local phase="$1" resolved ro majmin model serial wwn byid size
+    local mounts holder_conflicts holder_rc swaps
+    [ -n "${DEVICE:-}" ] || die "$phase: device path is empty"
+    [ -e "$DEVICE" ] || die "$phase: $DEVICE is missing (device unplugged or node changed); aborting"
+    resolved="$(realpath -e -- "$DEVICE")" || die "$phase: could not resolve $DEVICE"
+    [ "$resolved" = "$DEVICE" ] \
+        || die "$phase: device path identity changed: $DEVICE now resolves to $resolved; aborting"
+    [ -b "$DEVICE" ] || die "$phase: $DEVICE is no longer a block device; aborting"
+    if [ -e "/sys/class/block/$(basename "$DEVICE")/partition" ]; then
+        die "$phase: $DEVICE is now a partition, not a whole disk; aborting"
+    fi
+    ro="$(blockdev --getro "$DEVICE")" || die "$phase: blockdev --getro failed for $DEVICE"
+    [ "$ro" = "0" ] || die "$phase: $DEVICE is now read-only; aborting"
+    majmin="$(lsblk -dno MAJ:MIN "$DEVICE" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    [ "$majmin" = "$DEV_MAJMIN" ] \
+        || die "$phase: $DEVICE major:minor changed (was '${DEV_MAJMIN}', now '${majmin:-unknown}'); aborting"
+    model="$(lsblk -dno MODEL "$DEVICE" 2>/dev/null | head -n 1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+    [ "$model" = "$DEV_MODEL" ] \
+        || die "$phase: $DEVICE model changed (was '${DEV_MODEL}', now '${model}'); aborting"
+    serial="$(lsblk -dno SERIAL "$DEVICE" 2>/dev/null | head -n 1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+    [ "$serial" = "$DEV_SERIAL" ] \
+        || die "$phase: $DEVICE serial changed (was '${DEV_SERIAL}', now '${serial}'); aborting"
+    wwn="$(lsblk -dno WWN "$DEVICE" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    [ "$wwn" = "$DEV_WWN" ] \
+        || die "$phase: $DEVICE WWN changed (was '${DEV_WWN}', now '${wwn}'); aborting"
+    byid="$(device_by_id_names "$DEVICE")"
+    [ "$byid" = "$DEV_BYID" ] \
+        || die "$phase: $DEVICE /dev/disk/by-id identity changed (was '${DEV_BYID}', now '${byid}'); aborting"
+    size="$(blockdev --getsize64 "$DEVICE")" || die "$phase: blockdev --getsize64 failed for $DEVICE"
+    [ "$size" = "$DEV_BYTES" ] \
+        || die "$phase: $DEVICE size changed (was $DEV_BYTES bytes, now $size bytes); aborting"
+    mounts="$(lsblk -nrpo NAME,MOUNTPOINTS "$DEVICE" 2>/dev/null | awk 'NF>1 && $2!="" {print $1" -> "$2}')" \
+        || die "$phase: lsblk failed inspecting mounts on $DEVICE"
+    if [ -n "$mounts" ]; then
+        printf '%s\n' "$mounts" >&2
+        die "$phase: refusing to continue: $DEVICE now has mounted filesystems"
+    fi
+    holder_rc=0
+    holder_conflicts="$(device_holder_conflicts "$DEVICE")" || holder_rc=$?
+    if [ "$holder_rc" -eq 2 ]; then
+        die "$phase: lsblk failed enumerating block devices on $DEVICE"
+    fi
+    if [ -n "$holder_conflicts" ]; then
+        printf '%s\n' "$holder_conflicts" >&2
+        die "$phase: refusing to continue: $DEVICE now has layered block devices or active holders"
+    fi
+    swaps="$(swapon --show=NAME --noheadings 2>/dev/null)" \
+        || die "$phase: swapon --show failed; cannot verify $DEVICE is not in use as swap"
+    if grep -q "^${DEVICE}" <<< "$swaps"; then
+        die "$phase: refusing to continue: $DEVICE is now in use as swap"
+    fi
+    info "device identity re-verified ($phase): $DEVICE maj:min=$DEV_MAJMIN model=${DEV_MODEL:-?} serial=${DEV_SERIAL:-?} size=$DEV_BYTES"
+}
+
+verify_part_device() {
+    local phase="$1" pdev="$2" parent
+    [ -b "$pdev" ] || die "$phase: partition device $pdev is missing; aborting"
+    parent="$(lsblk -no PKNAME "$pdev" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    if [ -n "$parent" ] && [ "$parent" != "$(basename "$DEVICE")" ]; then
+        die "$phase: $pdev belongs to /dev/$parent, not $DEVICE; aborting"
+    fi
+}
+
+# Validate symlinks reachable from source paths and warn before copying them
+# into FAT32. Symlinks to regular files/directories are allowed and will be
+# dereferenced (FAT32 cannot store links, so copies contain regular
+# files/directories). Broken links, symlink loops, and links to special files
+# (devices/FIFOs/sockets) are refused with the link and target named. A warning
+# summary lists the count and first 20 path -> target samples.
+declare -A SYMLINK_WARNED_PATHS=()
+warn_symlink_derefs() {
+    local label="$1"; shift
+    local path link target parent_real target_real type rerr special sample
+    local scan_tmp scan_err rc
+    local -a samples=()
+    local count=0 shown=0
+    for path in "$@"; do
+        [[ -e "$path" || -L "$path" ]] || continue
+        if [[ -n "${SYMLINK_WARNED_PATHS[$path]:-}" ]]; then continue; fi
+        SYMLINK_WARNED_PATHS["$path"]=1
+        scan_tmp="$(mktemp "${TMPDIR:-/tmp}/edumintation-symlink-scan.XXXXXX")" \
+            || die "$label: could not create temporary file to scan symlinks under $path"
+        rc=0
+        scan_err="$(find -L "$path" -xtype l -print0 2>&1 > "$scan_tmp")" || rc=$?
+        if (( rc != 0 )); then
+            rm -f -- "$scan_tmp"
+            if [[ "$scan_err" == *"loop detected"* || "$scan_err" == *"symbolic links"* ]]; then
+                die "$label: refusing symlink loop under $path: ${scan_err:-loop detected}"
+            fi
+            die "$label: cannot scan symlinks under $path: ${scan_err:-find failed}"
+        fi
+        while IFS= read -r -d '' link; do
+            target="$(readlink -- "$link" 2>/dev/null || echo '?')"
+            if [[ ! -e "$link" ]]; then
+                rerr="$(realpath -e -- "$link" 2>&1 >/dev/null || true)"
+                rm -f -- "$scan_tmp"
+                if [[ "$rerr" == *"Too many levels"* || "$rerr" == *"symbolic links"* ]]; then
+                    die "$label: refusing symlink loop: $link -> $target (target cannot be resolved)"
+                fi
+                die "$label: refusing broken symlink: $link -> $target (target does not exist; replace it with the real file or remove the link)"
+            fi
+            if [[ -d "$link" ]]; then
+                if ! parent_real="$(realpath -e -- "$(dirname -- "$link")" 2>/dev/null)" \
+                    || ! target_real="$(realpath -e -- "$link" 2>/dev/null)"; then
+                    rm -f -- "$scan_tmp"
+                    die "$label: refusing unresolvable directory symlink: $link -> $target"
+                fi
+                if [[ "$parent_real" == "$target_real" || "$parent_real" == "$target_real"/* ]]; then
+                    rm -f -- "$scan_tmp"
+                    die "$label: refusing directory symlink loop: $link -> $target (resolves to $target_real, an ancestor of $parent_real)"
+                fi
+            elif [[ ! -f "$link" ]]; then
+                type="$(stat -Lc %F -- "$link" 2>/dev/null || echo 'special file')"
+                rm -f -- "$scan_tmp"
+                die "$label: refusing symlink to non-regular/non-directory special file ($type): $link -> $target"
+            fi
+            count=$((count + 1))
+            if (( shown < 20 )); then
+                samples+=("  $link -> $target")
+                shown=$((shown + 1))
+            fi
+        done < "$scan_tmp"
+        rm -f -- "$scan_tmp"
+        special="$(find -L "$path" \( -type b -o -type c -o -type p -o -type s \) -print -quit 2>/dev/null || true)"
+        if [[ -n "$special" ]]; then
+            die "$label: refusing special file (device/FIFO/socket) in source: $special"
+        fi
+        if (( count > 0 )); then
+            warn "$label: $count symlink(s) will be dereferenced when copying to FAT32 (targets become regular files/directories):"
+            for sample in "${samples[@]}"; do
+                printf '%s\n' "$sample" >&2
+            done
+            if (( count > shown )); then
+                warn "  ... $((count - shown)) more symlink(s) not listed"
+            fi
+            count=0
+            shown=0
+            samples=()
+        fi
+    done
 }
 
 if [ "$#" -eq 0 ]; then
@@ -242,9 +474,13 @@ validate_iso() {
 check_stale_artifacts() {
     local -a stale=()
     local f
-    while IFS= read -r f; do
-        [ -n "$f" ] && stale+=("preseed file newer than ISO: $f")
-    done < <(find "$PROJECT_DIR/preseed" -type f -newer "$ISO" -print 2>/dev/null | LC_ALL=C sort)
+    if [ -d "$PRESEED_DIR" ]; then
+        while IFS= read -r f; do
+            [ -n "$f" ] && stale+=("preseed file newer than ISO: $f")
+        done < <(find "$PRESEED_DIR" -type f -newer "$ISO" -print 2>/dev/null | LC_ALL=C sort)
+    else
+        warn "PRESEED_DIR does not exist: $PRESEED_DIR; skipping preseed freshness check"
+    fi
     if [ "$COPY_PAYLOAD" -eq 1 ] \
         && [ -f "$PROJECT_DIR/config/packages.list" ] \
         && [ -f "$PAYLOAD/debs/Packages.gz" ] \
@@ -275,6 +511,7 @@ check_stale_artifacts() {
 # Safety and prerequisite checks (before touching the device).
 # ---------------------------------------------------------------------------
 [ "$(id -u)" -eq 0 ] || die "must be run as root to write a block device and mount"
+acquire_usb_lock
 case "$DEVICE" in
     /dev/*) ;;
     *) die "--device must be an absolute /dev/... block device path" ;;
@@ -288,6 +525,9 @@ if [ -e "/sys/class/block/$(basename "$DEVICE")/partition" ]; then
 fi
 RO="$(blockdev --getro "$DEVICE")" || die "blockdev --getro failed for $DEVICE"
 [ "$RO" = "0" ] || die "$DEVICE is read-only"
+DEV_BYTES="$(blockdev --getsize64 "$DEVICE")" \
+    || die "blockdev --getsize64 failed for $DEVICE"
+[[ "$DEV_BYTES" =~ ^[0-9]+$ ]] || die "could not determine size of $DEVICE"
 
 # Refuse non-removable, non-USB disks (an unmounted internal disk must not pass).
 DISK_NAME="$(basename "$DEVICE")"
@@ -344,6 +584,7 @@ SWAPS="$(swapon --show=NAME --noheadings 2>/dev/null)" \
 if grep -q "^${DEVICE}" <<< "$SWAPS"; then
     die "refusing to overwrite $DEVICE: it is in use as swap"
 fi
+capture_device_identity
 
 command -v sfdisk >/dev/null 2>&1 || die "sfdisk is required (install: sudo apt-get install util-linux)"
 command -v mkfs.vfat >/dev/null 2>&1 || die "mkfs.vfat is required (install: sudo apt-get install dosfstools)"
@@ -355,7 +596,7 @@ command -v gzip >/dev/null 2>&1 || die "gzip is required to verify payload/debs/
 command -v rsync >/dev/null 2>&1 || command -v cp >/dev/null 2>&1 || die "rsync or cp is required (install: sudo apt-get install rsync)"
 
 [ -f "$ISO" ] || die "ISO not found: $ISO"
-ISO_BYTES="$(stat -c %s -- "$ISO")" || die "cannot stat ISO: $ISO"
+ISO_BYTES="$(stat -Lc %s -- "$ISO")" || die "cannot stat ISO: $ISO"
 ISO_NAME="$(basename -- "$ISO")"
 MIN_ISO_BYTES=$(( 1024 * 1024 ))
 [ "$ISO_BYTES" -ge "$MIN_ISO_BYTES" ] \
@@ -366,6 +607,7 @@ grep -Eq ':[[:space:]]*start=' <<< "$ISO_PTABLE" \
     || die "ISO hybrid partition table contains no partitions: $ISO"
 if [ "$COPY_PAYLOAD" -eq 1 ]; then
     [ -d "$PAYLOAD" ] || die "payload directory not found: $PAYLOAD (use --no-copy to skip)"
+    warn_symlink_derefs "payload preflight" "$PAYLOAD"
     verify_payload_tree "$PAYLOAD" "payload preflight"
 fi
 validate_iso "$ISO_BYTES"
@@ -440,8 +682,6 @@ END_SECTOR="$ISO_SECTORS"
 [ "$MAX_END" -gt "$END_SECTOR" ] && END_SECTOR="$MAX_END"
 START_SECTOR=$(( (END_SECTOR + 2047) / 2048 * 2048 ))
 
-DEV_BYTES="$(blockdev --getsize64 "$DEVICE")" \
-    || die "blockdev --getsize64 failed for $DEVICE"
 REQUIRED_BYTES=$(( START_SECTOR * 512 + 64 * 1024 * 1024 ))
 if [ "$DEV_BYTES" -lt "$REQUIRED_BYTES" ]; then
     die "$DEVICE is too small: ${DEV_BYTES} bytes, need at least ${REQUIRED_BYTES} bytes for ISO + MINT_DATA"
@@ -453,7 +693,7 @@ fi
 # 128 MiB margin. A 16 GB stick is the practical floor.
 MINT_AVAIL_BYTES=$(( DEV_BYTES - START_SECTOR * 512 ))
 if [ "$COPY_PAYLOAD" -eq 1 ]; then
-    PAYLOAD_BYTES="$(du -sb -- "$PAYLOAD" | awk '{print $1}')" \
+    PAYLOAD_BYTES="$(du -sbL -- "$PAYLOAD" | awk '{print $1}')" \
         || die "du failed sizing payload directory: $PAYLOAD"
     MINT_REQUIRED_BYTES=$(( ISO_BYTES + PAYLOAD_BYTES + 128 * 1024 * 1024 ))
     if [ "$MINT_AVAIL_BYTES" -lt "$MINT_REQUIRED_BYTES" ]; then
@@ -514,6 +754,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Re-verify after any interactive prompt/wait (stale-artifact prompt and
+# device confirmation) before the first destructive write.
+verify_device_identity "after confirmation, before writing ISO (dd)"
+
 # ---------------------------------------------------------------------------
 # 1. Write ISO.
 # ---------------------------------------------------------------------------
@@ -525,6 +769,7 @@ sync
 # ---------------------------------------------------------------------------
 # 2. Add MINT_DATA partition (MBR type 0x0c + matching GPT entry) after the ISO.
 # ---------------------------------------------------------------------------
+verify_device_identity "before adding MINT_DATA partition"
 info "Adding partition $PART_NUM at sector $START_SECTOR (type 0x0c)"
 DEV_TOTAL_SECTORS=$(( DEV_BYTES / 512 ))
 python3 - "$DEVICE" "$START_SECTOR" "$DEV_TOTAL_SECTORS" "$PART_NUM" <<'PY' \
@@ -664,6 +909,8 @@ done
 # ---------------------------------------------------------------------------
 # 3. Format MINT_DATA FAT32.
 # ---------------------------------------------------------------------------
+verify_device_identity "before formatting MINT_DATA (mkfs.vfat)"
+verify_part_device "before formatting MINT_DATA (mkfs.vfat)" "$PART_DEV"
 info "Creating FAT32 filesystem MINT_DATA on $PART_DEV"
 mkfs.vfat -F32 -n MINT_DATA "$PART_DEV" \
     || die "mkfs.vfat failed creating MINT_DATA on $PART_DEV (ISO is already written; check 'dmesg | tail' and re-run write-usb.sh)"
@@ -672,6 +919,9 @@ mkfs.vfat -F32 -n MINT_DATA "$PART_DEV" \
 # 4. Mount and copy payload/.
 # ---------------------------------------------------------------------------
 if [ "$COPY_PAYLOAD" -eq 1 ]; then
+    verify_device_identity "before mounting MINT_DATA and copying payload"
+    verify_part_device "before mounting MINT_DATA and copying payload" "$PART_DEV"
+    warn_symlink_derefs "payload copy" "$PAYLOAD"
     MNT="$(mktemp -d "${TMPDIR:-/tmp}/mint-data.XXXXXX")"
     info "Mounting $PART_DEV at $MNT"
     mount "$PART_DEV" "$MNT" \
@@ -679,7 +929,9 @@ if [ "$COPY_PAYLOAD" -eq 1 ]; then
     mkdir -p "$MNT/debs" "$MNT/apps" "$MNT/files" "$MNT/shared" "$MNT/ISO" "$MNT/tools" \
         || die "failed to create debs/apps/files/shared/ISO/tools directories in $MNT (check free space on $PART_DEV)"
     info "Copying payload from $PAYLOAD"
-    # FAT32 has no symlinks/permissions: dereference symlinks, don't copy modes.
+    # FAT32 has no symlinks/permissions: dereference symlinks (validated and
+    # warned about above) so targets land as regular files/directories, and
+    # don't copy modes.
     if command -v rsync >/dev/null 2>&1; then
         rsync -rtL --no-owner --no-group --no-perms --modify-window=2 "$PAYLOAD"/ "$MNT"/ \
             || die "rsync failed copying payload $PAYLOAD -> $PART_DEV (check free space on MINT_DATA; payload may be incomplete)"

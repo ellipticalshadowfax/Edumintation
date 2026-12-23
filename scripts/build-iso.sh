@@ -73,6 +73,22 @@ fi
 [ "$(realpath -m -- "$OUT_ISO")" != "$(realpath -m -- "$STOCK_ISO")" ] \
     || die "OUT_ISO must not be the same file as STOCK_ISO: $OUT_ISO"
 
+# Validate mandatory preseed inputs before touching any output or work dir.
+[ -d "$PRESEED_DIR" ] \
+    || die "preseed directory not found: $PRESEED_DIR (set PRESEED_DIR=/path/to/preseed)"
+missing_preseed=0
+for required_preseed in mint.seed preinstall.sh provision.sh success.sh mint-driver-check.sh; do
+    if [ ! -f "$PRESEED_DIR/$required_preseed" ]; then
+        echo "build-iso: ERROR: mandatory preseed file missing: $PRESEED_DIR/$required_preseed" >&2
+        missing_preseed=$((missing_preseed + 1))
+    elif [ ! -s "$PRESEED_DIR/$required_preseed" ]; then
+        echo "build-iso: ERROR: mandatory preseed file is empty: $PRESEED_DIR/$required_preseed" >&2
+        missing_preseed=$((missing_preseed + 1))
+    fi
+done
+[ "$missing_preseed" -eq 0 ] \
+    || die "refusing to build ISO with missing/empty mandatory preseed files in $PRESEED_DIR (required: mint.seed, preinstall.sh, provision.sh, success.sh, mint-driver-check.sh)"
+
 mkdir -p "$(dirname "$OUT_ISO")"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mint-build-iso.XXXXXX")"
 # Build to a sibling temporary file so a failed or interrupted build never
@@ -252,8 +268,8 @@ echo "$TORITO_REPORT" | grep -q '/isolinux/isolinux.bin' \
     || { echo "$TORITO_REPORT" >&2; die "isolinux boot path missing"; }
 echo "$TORITO_REPORT" | grep -q '/boot/grub/efi.img' \
     || { echo "$TORITO_REPORT" >&2; die "GRUB EFI boot path missing"; }
-echo "$SYSAREA_REPORT" | grep -q 'MBR partition' \
-    || { echo "$SYSAREA_REPORT" >&2; die "hybrid MBR partition table missing"; }
+echo "$SYSAREA_REPORT" | grep -Eq '^MBR partition[[:space:]]*:[[:space:]]+[1-4][[:space:]]+0x[0-9a-fA-F]{2}[[:space:]]+0x[0-9a-fA-F]{2}[[:space:]]+[0-9]+[[:space:]]+[1-9][0-9]*' \
+    || { echo "$SYSAREA_REPORT" >&2; die "hybrid MBR partition entry missing (expected an MBR partition status/type/start/blocks row)"; }
 
 info "El Torito + system area:"
 echo "$TORITO_REPORT" | grep -E '^El Torito (boot img|img path)' | sed 's/^/  /'

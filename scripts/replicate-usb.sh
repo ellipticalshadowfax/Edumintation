@@ -21,7 +21,7 @@
 #   --deb-dir DIR          Extra directory containing .deb files (repeatable)
 #   --deb FILE             Extra .deb file (repeatable)
 #   --files DIR            Folder whose contents go into MINT_DATA/files/
-#                          (repeatable; symlinks dereferenced)
+#                          (repeatable; symlinks dereferenced with a warning)
 #   --no-shared            Keep base payload shared/ instead of cloning /srv/shared
 #   --no-tui               Use plain prompts instead of whiptail/dialog
 #   --packages-file FILE   Read selected package names from FILE (one per line)
@@ -79,6 +79,11 @@ DRIFT_MISSING_COUNT=0
 TREE_BYTES=0
 ISO_BYTES=0
 DEV_BYTES=0
+DEV_MAJMIN=""
+DEV_MODEL=""
+DEV_SERIAL=""
+DEV_WWN=""
+DEV_BYID=""
 BASE_PAYLOAD_BYTES=0
 SHARED_BYTES=0
 FILES_BYTES=0
@@ -183,6 +188,163 @@ device_holder_conflicts() {
     printf '%s' "$conflicts"
     [ -n "$conflicts" ]
 }
+
+# List stable /dev/disk/by-id link names pointing at $device (if any).
+device_by_id_names() {
+    local device="$1" l target name
+    for l in /dev/disk/by-id/*; do
+        [ -L "$l" ] || continue
+        target="$(realpath -e -- "$l" 2>/dev/null || true)"
+        [ "$target" = "$device" ] || continue
+        name="${l##*/}"
+        printf '%s\n' "$name"
+    done | LC_ALL=C sort | tr '\n' ' '
+}
+
+capture_device_identity() {
+    DEV_MAJMIN="$(lsblk -dno MAJ:MIN "$DEVICE" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    [ -n "$DEV_MAJMIN" ] || die "cannot determine major:minor identity for $DEVICE"
+    DEV_MODEL="$(lsblk -dno MODEL "$DEVICE" 2>/dev/null | head -n 1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+    DEV_SERIAL="$(lsblk -dno SERIAL "$DEVICE" 2>/dev/null | head -n 1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+    DEV_WWN="$(lsblk -dno WWN "$DEVICE" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    DEV_BYID="$(device_by_id_names "$DEVICE")"
+}
+
+# Re-resolve and re-verify the exact device identity captured by check_device,
+# plus mounted/holder/swap/read-only state, before invoking write-usb.sh.
+verify_device_identity() {
+    local phase="$1" resolved ro majmin model serial wwn byid size
+    local mounts holder_conflicts holder_rc swaps
+    [ -n "${DEVICE:-}" ] || die "$phase: device path is empty"
+    [ -e "$DEVICE" ] || die "$phase: $DEVICE is missing (device unplugged or node changed)"
+    resolved="$(realpath -e -- "$DEVICE")" || die "$phase: could not resolve $DEVICE"
+    [ "$resolved" = "$DEVICE" ] \
+        || die "$phase: device path identity changed: $DEVICE now resolves to $resolved"
+    [ -b "$DEVICE" ] || die "$phase: $DEVICE is no longer a block device"
+    if [ -e "/sys/class/block/$(basename "$DEVICE")/partition" ]; then
+        die "$phase: $DEVICE is now a partition, not a whole disk"
+    fi
+    ro="$(blockdev --getro "$DEVICE")" || die "$phase: blockdev --getro failed for $DEVICE"
+    [ "$ro" = "0" ] || die "$phase: $DEVICE is now read-only"
+    majmin="$(lsblk -dno MAJ:MIN "$DEVICE" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    [ "$majmin" = "$DEV_MAJMIN" ] \
+        || die "$phase: $DEVICE major:minor changed (was '${DEV_MAJMIN}', now '${majmin:-unknown}')"
+    model="$(lsblk -dno MODEL "$DEVICE" 2>/dev/null | head -n 1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+    [ "$model" = "$DEV_MODEL" ] \
+        || die "$phase: $DEVICE model changed (was '${DEV_MODEL}', now '${model}')"
+    serial="$(lsblk -dno SERIAL "$DEVICE" 2>/dev/null | head -n 1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+    [ "$serial" = "$DEV_SERIAL" ] \
+        || die "$phase: $DEVICE serial changed (was '${DEV_SERIAL}', now '${serial}')"
+    wwn="$(lsblk -dno WWN "$DEVICE" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    [ "$wwn" = "$DEV_WWN" ] \
+        || die "$phase: $DEVICE WWN changed (was '${DEV_WWN}', now '${wwn}')"
+    byid="$(device_by_id_names "$DEVICE")"
+    [ "$byid" = "$DEV_BYID" ] \
+        || die "$phase: $DEVICE /dev/disk/by-id identity changed (was '${DEV_BYID}', now '${byid}')"
+    size="$(blockdev --getsize64 "$DEVICE")" || die "$phase: blockdev --getsize64 failed for $DEVICE"
+    [ "$size" = "$DEV_BYTES" ] \
+        || die "$phase: $DEVICE size changed (was $DEV_BYTES bytes, now $size bytes)"
+    mounts="$(lsblk -nrpo NAME,MOUNTPOINTS "$DEVICE" 2>/dev/null | awk 'NF>1 && $2!="" {print $1" -> "$2}')" \
+        || die "$phase: lsblk failed inspecting mounts on $DEVICE"
+    if [[ -n "$mounts" ]]; then
+        printf '%s\n' "$mounts" >&2
+        die "$phase: refusing to continue: $DEVICE now has mounted filesystems"
+    fi
+    holder_rc=0
+    holder_conflicts="$(device_holder_conflicts "$DEVICE")" || holder_rc=$?
+    if [[ "$holder_rc" -eq 2 ]]; then
+        die "$phase: lsblk failed enumerating block devices on $DEVICE"
+    fi
+    if [[ -n "$holder_conflicts" ]]; then
+        printf '%s\n' "$holder_conflicts" >&2
+        die "$phase: refusing to continue: $DEVICE now has layered block devices or active holders"
+    fi
+    swaps="$(swapon --show=NAME --noheadings 2>/dev/null)" \
+        || die "$phase: swapon --show failed; cannot verify $DEVICE is not in use as swap"
+    if grep -q "^${DEVICE}" <<< "$swaps"; then
+        die "$phase: refusing to continue: $DEVICE is now in use as swap"
+    fi
+    log "device identity re-verified ($phase): $DEVICE maj:min=$DEV_MAJMIN model=${DEV_MODEL:-?} serial=${DEV_SERIAL:-?} size=$DEV_BYTES"
+}
+
+# Validate symlinks reachable from user-supplied payload inputs and warn before
+# copying them into the payload tree (targets become regular files/directories;
+# FAT32 cannot store links). Broken links, symlink loops, and links to special
+# files (devices/FIFOs/sockets) are refused with the link and target named. A
+# warning summary lists the count and first 20 path -> target samples.
+declare -A SYMLINK_WARNED_PATHS=()
+warn_symlink_derefs() {
+    local label="$1"; shift
+    local path link target parent_real target_real type rerr special sample
+    local scan_tmp scan_err rc
+    local -a samples=()
+    local count=0 shown=0
+    for path in "$@"; do
+        [[ -e "$path" || -L "$path" ]] || continue
+        if [[ -n "${SYMLINK_WARNED_PATHS[$path]:-}" ]]; then continue; fi
+        SYMLINK_WARNED_PATHS["$path"]=1
+        scan_tmp="$(mktemp "${TMPDIR:-/tmp}/edumintation-symlink-scan.XXXXXX")" \
+            || die "$label: could not create temporary file to scan symlinks under $path"
+        rc=0
+        scan_err="$(find -L "$path" -xtype l -print0 2>&1 > "$scan_tmp")" || rc=$?
+        if (( rc != 0 )); then
+            rm -f -- "$scan_tmp"
+            if [[ "$scan_err" == *"loop detected"* || "$scan_err" == *"symbolic links"* ]]; then
+                die "$label: refusing symlink loop under $path: ${scan_err:-loop detected}"
+            fi
+            die "$label: cannot scan symlinks under $path: ${scan_err:-find failed}"
+        fi
+        while IFS= read -r -d '' link; do
+            target="$(readlink -- "$link" 2>/dev/null || echo '?')"
+            if [[ ! -e "$link" ]]; then
+                rerr="$(realpath -e -- "$link" 2>&1 >/dev/null || true)"
+                rm -f -- "$scan_tmp"
+                if [[ "$rerr" == *"Too many levels"* || "$rerr" == *"symbolic links"* ]]; then
+                    die "$label: refusing symlink loop: $link -> $target (target cannot be resolved)"
+                fi
+                die "$label: refusing broken symlink: $link -> $target (target does not exist; replace it with the real file or remove the link)"
+            fi
+            if [[ -d "$link" ]]; then
+                if ! parent_real="$(realpath -e -- "$(dirname -- "$link")" 2>/dev/null)" \
+                    || ! target_real="$(realpath -e -- "$link" 2>/dev/null)"; then
+                    rm -f -- "$scan_tmp"
+                    die "$label: refusing unresolvable directory symlink: $link -> $target"
+                fi
+                if [[ "$parent_real" == "$target_real" || "$parent_real" == "$target_real"/* ]]; then
+                    rm -f -- "$scan_tmp"
+                    die "$label: refusing directory symlink loop: $link -> $target (resolves to $target_real, an ancestor of $parent_real)"
+                fi
+            elif [[ ! -f "$link" ]]; then
+                type="$(stat -Lc %F -- "$link" 2>/dev/null || echo 'special file')"
+                rm -f -- "$scan_tmp"
+                die "$label: refusing symlink to non-regular/non-directory special file ($type): $link -> $target"
+            fi
+            count=$((count + 1))
+            if (( shown < 20 )); then
+                samples+=("  $link -> $target")
+                shown=$((shown + 1))
+            fi
+        done < "$scan_tmp"
+        rm -f -- "$scan_tmp"
+        special="$(find -L "$path" \( -type b -o -type c -o -type p -o -type s \) -print -quit 2>/dev/null || true)"
+        if [[ -n "$special" ]]; then
+            die "$label: refusing special file (device/FIFO/socket) in source: $special"
+        fi
+        if (( count > 0 )); then
+            warn "$label: $count symlink(s) will be dereferenced when copying into the payload tree (targets become regular files/directories):"
+            for sample in "${samples[@]}"; do
+                printf '%s\n' "$sample" >&2
+            done
+            if (( count > shown )); then
+                warn "  ... $((count - shown)) more symlink(s) not listed"
+            fi
+            count=0
+            shown=0
+            samples=()
+        fi
+    done
+}
+
 die_usage() { printf 'replicate-usb: ERROR: %s\n' "$*" >&2; usage >&2; exit 2; }
 
 usage() {
@@ -313,7 +475,8 @@ require_tools() {
     local t
     for t in xorriso dpkg-deb dpkg-query dpkg-scanpackages gzip sha256sum \
              blockdev lsblk findmnt swapon dpkg realpath stat du find sort \
-             awk grep sed tr head basename dirname mktemp cp mkdir rm; do
+             awk grep sed tr head basename dirname mktemp cp mkdir rm \
+             cmp readlink; do
         command -v "$t" >/dev/null 2>&1 || die "required tool not found: $t"
     done
     command -v rsync >/dev/null 2>&1 || command -v cp >/dev/null 2>&1 \
@@ -531,6 +694,7 @@ check_device() {
     DEV_BYTES="$(blockdev --getsize64 "$DEVICE")" \
         || die "blockdev --getsize64 failed for $DEVICE"
     [[ "$DEV_BYTES" =~ ^[0-9]+$ ]] || die "could not determine size of $DEVICE"
+    capture_device_identity
 }
 
 # ---------------------------------------------------------------------------
@@ -541,8 +705,8 @@ verify_payload_inventory() {
     local actual="$WORK_DIR/payload-inventory.actual"
     local expected="$WORK_DIR/payload-inventory.expected"
     # Same rule as provision.sh: sorted relative file list of payload/,
-    # excluding inventory.txt itself.
-    ( cd "$PAYLOAD_DIR" && find . -type f ! -path './inventory.txt' -printf '%P\n' | LC_ALL=C sort ) > "$actual" \
+    # excluding inventory.txt itself; follow symlinks like the dereferenced copy.
+    ( cd "$PAYLOAD_DIR" && find -L . -type f ! -path './inventory.txt' -printf '%P\n' | LC_ALL=C sort ) > "$actual" \
         || die "failed to enumerate payload files under $PAYLOAD_DIR"
     sed -e 's|^\./||' -e '/^$/d' "$inv" | LC_ALL=C sort > "$expected" \
         || die "failed to read $inv"
@@ -956,7 +1120,7 @@ index_deb_file() {
 
     DEB_FILE["$pkg"]="$deb"
     DEB_VER["$pkg"]="$ver"
-    DEB_SIZE["$pkg"]="$(stat -c %s -- "$deb" 2>/dev/null || echo 0)"
+    DEB_SIZE["$pkg"]="$(stat -Lc %s -- "$deb" 2>/dev/null || echo 0)"
     DEB_ARCH["$pkg"]="$arch"
     DEB_SECTION["$pkg"]="$section"
     DEB_DESC["$pkg"]="$desc"
@@ -984,11 +1148,14 @@ discover_debs() {
     local d f
     for d in ${DEB_DIRS[@]+"${DEB_DIRS[@]}"}; do
         [[ -d "$d" ]] || die "--deb-dir not found or not a directory: $d"
-        find "$d" -maxdepth 1 -type f -name '*.deb' -print 2>/dev/null \
+        warn_symlink_derefs "--deb-dir $d" "$d"
+        find -L "$d" -maxdepth 1 -type f -name '*.deb' -print 2>/dev/null \
             | LC_ALL=C sort >> "$list" || true
     done
     for f in ${DEB_FILES[@]+"${DEB_FILES[@]}"}; do
-        [[ -f "$f" ]] || die "--deb file not found: $f"
+        [[ -e "$f" || -L "$f" ]] || die "--deb file not found: $f"
+        warn_symlink_derefs "--deb $f" "$f"
+        [[ -f "$f" ]] || die "--deb is not a regular file: $f"
         printf '%s\n' "$f" >> "$list"
     done
     local count=0
@@ -1041,13 +1208,20 @@ build_candidate_provides() {
 
 # Validate a dpkg-repack-produced .deb before adding it to the clone payload.
 # dpkg-repack snapshots the live installed files, so without this a modified
-# conffile (possibly containing secrets) or a file deleted from disk would be
-# shipped silently.  Requires the exact installed file list and unmodified
-# contents according to the installed md5sums/conffile hashes.
+# conffile (possibly containing secrets), a modified maintainer script, a
+# retargeted symlink, or a file deleted from disk would be shipped silently.
+# Requires the exact installed file list, unmodified contents according to the
+# installed md5sums/conffile hashes, control maintainer scripts matching
+# /var/lib/dpkg/info, and symlinks whose targets match installed paths and stay
+# inside normal system locations.
 validate_repacked_deb() {
     local pkg="$1" deb="$2"
-    local dir valdir p listfile expected actual missing extra
+    local dir valdir p listfile declared expected actual missing extra unlisted unpresent
     local md5file="" f sum path got chash cpath clines
+    local linkpath linktarget installed_target norm
+    local ctrl script extracted installed_script cand pkg_arch host_arch cfile
+    local has_extracted has_installed
+    local -a cands=()
     dir="$(dirname -- "$deb")"
     valdir="$dir/validate"
 
@@ -1074,33 +1248,69 @@ validate_repacked_deb() {
         rm -rf -- "$valdir"; return 1
     fi
 
+    declared="$valdir/declared.files"
     expected="$valdir/expected.files"
     actual="$valdir/actual.files"
+    : > "$declared"
     : > "$expected"
+    # dpkg-query -L also emits non-path diversion notices (e.g. "package
+    # diverts others to: /bin"); only lines starting with '/' are package
+    # paths. The declared set is every such path; expected is the subset that
+    # currently exists on the installed filesystem (lstat). Packages installed
+    # with pruned optional files (locale/man pages) still list them in dpkg's
+    # file list/md5sums, but dpkg-repack legitimately omits absent files.
     while IFS= read -r p || [[ -n "${p:-}" ]]; do
         [[ -n "${p:-}" ]] || continue
+        [[ "$p" == /* ]] || continue
         [[ "$p" == "/" ]] && continue
         p="${p#/}"
-        [[ "$p" == "." ]] && continue
+        [[ -n "$p" && "$p" != "." ]] || continue
+        printf '%s\n' "$p" >> "$declared"
         if [[ -d "/$p" && ! -L "/$p" ]]; then continue; fi
-        printf '%s\n' "$p" >> "$expected"
+        if [[ -e "/$p" || -L "/$p" ]]; then
+            printf '%s\n' "$p" >> "$expected"
+        fi
     done < "$listfile"
     if ! ( cd "$valdir/fs" && find . \( -type f -o -type l \) -printf '%P\n' | LC_ALL=C sort ) > "$actual"; then
         warn "refusing repacked $pkg: cannot enumerate extracted files"
         rm -rf -- "$valdir"; return 1
     fi
-    LC_ALL=C sort -o "$expected" "$expected" || { rm -rf -- "$valdir"; return 1; }
+    LC_ALL=C sort -u -o "$declared" "$declared" || { rm -rf -- "$valdir"; return 1; }
+    LC_ALL=C sort -u -o "$expected" "$expected" || { rm -rf -- "$valdir"; return 1; }
 
     missing="$(LC_ALL=C comm -23 "$expected" "$actual" | head -n 5 || true)"
     if [[ -n "$missing" ]]; then
         warn "refusing repacked $pkg: files missing from .deb: $(printf '%s ' $missing)"
         rm -rf -- "$valdir"; return 1
     fi
-    extra="$(LC_ALL=C comm -13 "$expected" "$actual" | head -n 5 || true)"
-    if [[ -n "$extra" ]]; then
-        warn "refusing repacked $pkg: .deb contains files outside the installed package list: $(printf '%s ' $extra)"
+    unlisted="$(LC_ALL=C comm -13 "$declared" "$actual" | head -n 5 || true)"
+    if [[ -n "$unlisted" ]]; then
+        warn "refusing repacked $pkg: .deb contains files outside the installed package's declared file list: $(printf '%s ' $unlisted)"
         rm -rf -- "$valdir"; return 1
     fi
+    unpresent="$(LC_ALL=C comm -13 "$expected" "$actual" | head -n 5 || true)"
+    if [[ -n "$unpresent" ]]; then
+        warn "refusing repacked $pkg: .deb contains files not present on the installed filesystem: $(printf '%s ' $unpresent)"
+        rm -rf -- "$valdir"; return 1
+    fi
+
+    # Reject lstat type changes (symlink <-> regular file) for every path that
+    # exists on the installed filesystem: md5sums does not cover symlinks, so
+    # comparing extracted contents alone would miss these swaps.
+    while IFS= read -r f || [[ -n "${f:-}" ]]; do
+        [[ -n "${f:-}" ]] || continue
+        if [[ -L "/$f" ]]; then
+            if [[ ! -L "$valdir/fs/$f" ]]; then
+                warn "refusing repacked $pkg: .deb entry type differs from installed symlink: /$f (expected symlink, found regular file)"
+                rm -rf -- "$valdir"; return 1
+            fi
+        elif [[ -f "/$f" ]]; then
+            if [[ -L "$valdir/fs/$f" || ! -f "$valdir/fs/$f" ]]; then
+                warn "refusing repacked $pkg: .deb entry type differs from installed regular file: /$f (expected regular file, found symlink or non-regular entry)"
+                rm -rf -- "$valdir"; return 1
+            fi
+        fi
+    done < "$expected"
 
     for f in "/var/lib/dpkg/info/$pkg.md5sums" "/var/lib/dpkg/info/${pkg}:amd64.md5sums"; do
         if [[ -f "$f" ]]; then md5file="$f"; break; fi
@@ -1114,8 +1324,15 @@ validate_repacked_deb() {
         sum="${f%% *}"
         path="${f#"$sum"  }"
         if [[ "$path" == "$f" ]]; then path="${f#"$sum" }"; fi
-        if [[ ! -f "$valdir/fs/$path" ]]; then
-            warn "refusing repacked $pkg: file missing from .deb: $path"
+        # The package's recorded md5sums may name optional files that were
+        # pruned/removed from the live filesystem (locale/man pages); lstat
+        # absence means dpkg-repack legitimately omits them. Anything present
+        # on disk must be present in the .deb as a regular file and match.
+        if [[ ! -e "/$path" && ! -L "/$path" ]]; then
+            continue
+        fi
+        if [[ -L "$valdir/fs/$path" || ! -f "$valdir/fs/$path" ]]; then
+            warn "refusing repacked $pkg: md5sums-listed file is missing or not a regular file in .deb: $path"
             rm -rf -- "$valdir"; return 1
         fi
         got="$(md5sum -- "$valdir/fs/$path" | awk '{print $1}')"
@@ -1137,8 +1354,8 @@ validate_repacked_deb() {
         if ! LC_ALL=C grep -qxF -- "$path" "$actual" 2>/dev/null; then
             continue
         fi
-        if [[ ! -f "$valdir/fs/$path" ]]; then
-            warn "refusing repacked $pkg: conffile missing from .deb: $cpath"
+        if [[ -L "$valdir/fs/$path" || ! -f "$valdir/fs/$path" ]]; then
+            warn "refusing repacked $pkg: conffile is missing or not a regular file in .deb: $cpath"
             rm -rf -- "$valdir"; return 1
         fi
         got="$(md5sum -- "$valdir/fs/$path" | awk '{print $1}')"
@@ -1147,6 +1364,100 @@ validate_repacked_deb() {
             rm -rf -- "$valdir"; return 1
         fi
     done <<< "$clines"
+
+    # Validate symlinks: target must match the installed package-owned path
+    # exactly and must not resolve outside normal system locations.
+    while IFS= read -r f || [[ -n "${f:-}" ]]; do
+        [[ -n "${f:-}" ]] || continue
+        [[ -L "$valdir/fs/$f" ]] || continue
+        linkpath="/$f"
+        if [[ ! -L "$linkpath" ]]; then
+            warn "refusing repacked $pkg: .deb contains symlink where installed path is not a symlink: $linkpath"
+            rm -rf -- "$valdir"; return 1
+        fi
+        linktarget="$(readlink -- "$valdir/fs/$f" 2>/dev/null || true)"
+        installed_target="$(readlink -- "$linkpath" 2>/dev/null || true)"
+        if [[ -z "$linktarget" || "$linktarget" != "$installed_target" ]]; then
+            warn "refusing repacked $pkg: symlink target differs from installed path: $linkpath (deb -> '${linktarget}', installed -> '${installed_target}')"
+            rm -rf -- "$valdir"; return 1
+        fi
+        if [[ "$linktarget" == /* ]]; then
+            norm="$(realpath -m -- "$linktarget" 2>/dev/null || printf '%s' "$linktarget")"
+        else
+            norm="$(realpath -m -- "$(dirname -- "$linkpath")/$linktarget" 2>/dev/null || true)"
+        fi
+        case "$norm" in
+            /usr|/usr/*|/etc|/etc/*|/lib|/lib/*|/lib32|/lib32/*|/lib64|/lib64/*|/libx32|/libx32/*|/bin|/bin/*|/sbin|/sbin/*|/opt|/opt/*|/var|/var/*|/run|/run/*|/dev|/dev/*)
+                ;;
+            *)
+                warn "refusing repacked $pkg: symlink points outside expected system locations: $linkpath -> $linktarget (resolves to ${norm:-?})"
+                rm -rf -- "$valdir"; return 1
+                ;;
+        esac
+    done < "$actual"
+
+    # Validate control-archive maintainer scripts/triggers/shlibs against the
+    # installed package's /var/lib/dpkg/info copies (absence must match too).
+    ctrl="$valdir/control"
+    if ! dpkg-deb -e "$deb" "$ctrl" >/dev/null 2>&1; then
+        warn "refusing repacked $pkg: .deb control archive cannot be extracted for validation"
+        rm -rf -- "$valdir"; return 1
+    fi
+    pkg_arch="$(dpkg-query -W -f='${Architecture}' "$pkg" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    host_arch="$(dpkg --print-architecture 2>/dev/null || true)"
+    for script in preinst postinst prerm postrm config triggers shlibs; do
+        extracted="$ctrl/$script"
+        installed_script=""
+        cands=("/var/lib/dpkg/info/${pkg}.${script}")
+        if [[ -n "$pkg_arch" ]]; then
+            cands+=("/var/lib/dpkg/info/${pkg}:${pkg_arch}.${script}")
+        fi
+        if [[ -n "$host_arch" && "$host_arch" != "$pkg_arch" ]]; then
+            cands+=("/var/lib/dpkg/info/${pkg}:${host_arch}.${script}")
+        fi
+        for cand in "${cands[@]}"; do
+            if [[ -e "$cand" || -L "$cand" ]]; then
+                installed_script="$cand"
+                break
+            fi
+        done
+        has_extracted=0
+        has_installed=0
+        if [[ -e "$extracted" || -L "$extracted" ]]; then has_extracted=1; fi
+        if [[ -n "$installed_script" ]]; then has_installed=1; fi
+        if [[ "$has_extracted" -ne "$has_installed" ]]; then
+            if [[ "$has_extracted" -eq 1 ]]; then
+                warn "refusing repacked $pkg: .deb contains control file '$script' not present in installed /var/lib/dpkg/info state"
+            else
+                warn "refusing repacked $pkg: installed control file '$script' ($installed_script) is missing from the .deb"
+            fi
+            rm -rf -- "$valdir"; return 1
+        fi
+        if [[ "$has_extracted" -eq 1 ]]; then
+            if [[ ! -f "$extracted" || -L "$extracted" ]]; then
+                warn "refusing repacked $pkg: control file '$script' in .deb is not a regular file"
+                rm -rf -- "$valdir"; return 1
+            fi
+            if [[ ! -f "$installed_script" || -L "$installed_script" ]]; then
+                warn "refusing repacked $pkg: installed control file '$installed_script' is not a regular file"
+                rm -rf -- "$valdir"; return 1
+            fi
+            if ! cmp -s -- "$extracted" "$installed_script"; then
+                warn "refusing repacked $pkg: control file '$script' differs from installed $installed_script"
+                rm -rf -- "$valdir"; return 1
+            fi
+        fi
+    done
+    while IFS= read -r cfile; do
+        [[ -n "$cfile" ]] || continue
+        case "$cfile" in
+            preinst|postinst|prerm|postrm|config|triggers|shlibs) ;;
+            *)
+                warn "refusing repacked $pkg: unexpected executable control member in .deb: $cfile"
+                rm -rf -- "$valdir"; return 1
+                ;;
+        esac
+    done < <(find "$ctrl" -mindepth 1 -type f -perm /111 -printf '%P\n' 2>/dev/null | LC_ALL=C sort)
 
     rm -rf -- "$valdir"
     return 0
@@ -1549,24 +1860,38 @@ dir_bytes() {
 
 file_bytes() {
     local n
-    n="$(stat -c %s -- "$1" 2>/dev/null || echo 0)"
+    n="$(stat -Lc %s -- "$1" 2>/dev/null || echo 0)"
     [[ "$n" =~ ^[0-9]+$ ]] || n=0
     printf '%s\n' "$n"
 }
 
 compute_payload_base_bytes() {
     local total=0
-    if [[ -d "$PAYLOAD_DIR/debs" ]]; then total=$(( total + $(dir_bytes "$PAYLOAD_DIR/debs") )); fi
-    if [[ -d "$PAYLOAD_DIR/apps" ]]; then total=$(( total + $(dir_bytes "$PAYLOAD_DIR/apps") )); fi
-    if [[ -f "$PAYLOAD_DIR/extra-packages.txt" ]]; then total=$(( total + $(file_bytes "$PAYLOAD_DIR/extra-packages.txt") )); fi
-    if [[ -f "$PAYLOAD_DIR/base-updates.tsv" ]]; then total=$(( total + $(file_bytes "$PAYLOAD_DIR/base-updates.tsv") )); fi
+    if [[ -d "$PAYLOAD_DIR/debs" ]]; then
+        warn_symlink_derefs "payload/debs" "$PAYLOAD_DIR/debs"
+        total=$(( total + $(dir_bytes "$PAYLOAD_DIR/debs" L) ))
+    fi
+    if [[ -d "$PAYLOAD_DIR/apps" ]]; then
+        warn_symlink_derefs "payload/apps" "$PAYLOAD_DIR/apps"
+        total=$(( total + $(dir_bytes "$PAYLOAD_DIR/apps" L) ))
+    fi
+    if [[ -f "$PAYLOAD_DIR/extra-packages.txt" || -L "$PAYLOAD_DIR/extra-packages.txt" ]]; then
+        warn_symlink_derefs "payload/extra-packages.txt" "$PAYLOAD_DIR/extra-packages.txt"
+        total=$(( total + $(file_bytes "$PAYLOAD_DIR/extra-packages.txt") ))
+    fi
+    if [[ -f "$PAYLOAD_DIR/base-updates.tsv" || -L "$PAYLOAD_DIR/base-updates.tsv" ]]; then
+        warn_symlink_derefs "payload/base-updates.tsv" "$PAYLOAD_DIR/base-updates.tsv"
+        total=$(( total + $(file_bytes "$PAYLOAD_DIR/base-updates.tsv") ))
+    fi
     printf '%s\n' "$total"
 }
 
 compute_shared_bytes() {
     if [[ "$NO_SHARED" -eq 0 && -d /srv/shared ]]; then
+        warn_symlink_derefs "/srv/shared" "/srv/shared"
         dir_bytes /srv/shared L
     elif [[ -d "$PAYLOAD_DIR/shared" ]]; then
+        warn_symlink_derefs "payload/shared" "$PAYLOAD_DIR/shared"
         dir_bytes "$PAYLOAD_DIR/shared" L
     else
         printf '0\n'
@@ -1577,6 +1902,7 @@ compute_files_bytes() {
     local total=0 d
     for d in ${FILES_DIRS[@]+"${FILES_DIRS[@]}"}; do
         [[ -d "$d" ]] || die "--files path is not a directory: $d"
+        warn_symlink_derefs "--files $d" "$d"
         total=$(( total + $(dir_bytes "$d" L) ))
     done
     printf '%s\n' "$total"
@@ -1976,12 +2302,12 @@ maybe_prompt_files() {
 warn_about_dotfiles() {
     local dir="$1"
     local topdots
-    topdots="$(find "$dir" -mindepth 1 -maxdepth 1 -name '.*' -printf '%f\n' 2>/dev/null | LC_ALL=C sort | tr '\n' ' ' || true)"
+    topdots="$(find -L "$dir" -mindepth 1 -maxdepth 1 -name '.*' -printf '%f\n' 2>/dev/null | LC_ALL=C sort | tr '\n' ' ' || true)"
     if [[ -n "${topdots//[[:space:]]/}" ]]; then
         warn "files source $dir contains dotfiles: ${topdots% } (check for secrets such as .ssh/.gnupg before shipping)"
     fi
     local sensitive
-    sensitive="$(find "$dir" \( -name '.ssh' -o -name '.gnupg' -o -name '.gnupg2' \) -print 2>/dev/null | head -n 10 || true)"
+    sensitive="$(find -L "$dir" \( -name '.ssh' -o -name '.gnupg' -o -name '.gnupg2' \) -print 2>/dev/null | head -n 10 || true)"
     if [[ -n "$sensitive" ]]; then
         while IFS= read -r s; do
             [[ -n "$s" ]] && warn "files source contains sensitive directory: $s"
@@ -2022,29 +2348,40 @@ copy_base_payload() {
     local tree="$1"
     mkdir -p "$tree/debs" "$tree/apps" "$tree/files" "$tree/shared"
     if [[ -d "$PAYLOAD_DIR/debs" ]]; then
-        cp -a -- "$PAYLOAD_DIR/debs/." "$tree/debs/" || die "failed to copy base payload debs/"
+        warn_symlink_derefs "payload/debs" "$PAYLOAD_DIR/debs"
+        cp -aL -- "$PAYLOAD_DIR/debs/." "$tree/debs/" || die "failed to copy base payload debs/"
     fi
     if [[ -d "$PAYLOAD_DIR/apps" ]]; then
-        cp -a -- "$PAYLOAD_DIR/apps/." "$tree/apps/" || die "failed to copy base payload apps/"
+        warn_symlink_derefs "payload/apps" "$PAYLOAD_DIR/apps"
+        cp -aL -- "$PAYLOAD_DIR/apps/." "$tree/apps/" || die "failed to copy base payload apps/"
     fi
-    if [[ -f "$PAYLOAD_DIR/extra-packages.txt" ]]; then
-        cp -a -- "$PAYLOAD_DIR/extra-packages.txt" "$tree/extra-packages.txt" || die "failed to copy extra-packages.txt"
+    if [[ -f "$PAYLOAD_DIR/extra-packages.txt" || -L "$PAYLOAD_DIR/extra-packages.txt" ]]; then
+        warn_symlink_derefs "payload/extra-packages.txt" "$PAYLOAD_DIR/extra-packages.txt"
+        [[ -f "$PAYLOAD_DIR/extra-packages.txt" ]] \
+            || die "base payload extra-packages.txt is not a regular file (or is a broken symlink): $PAYLOAD_DIR/extra-packages.txt"
+        cp -aL -- "$PAYLOAD_DIR/extra-packages.txt" "$tree/extra-packages.txt" || die "failed to copy extra-packages.txt"
     fi
-    if [[ -f "$PAYLOAD_DIR/base-updates.tsv" ]]; then
-        cp -a -- "$PAYLOAD_DIR/base-updates.tsv" "$tree/base-updates.tsv" || die "failed to copy base-updates.tsv"
+    if [[ -f "$PAYLOAD_DIR/base-updates.tsv" || -L "$PAYLOAD_DIR/base-updates.tsv" ]]; then
+        warn_symlink_derefs "payload/base-updates.tsv" "$PAYLOAD_DIR/base-updates.tsv"
+        [[ -f "$PAYLOAD_DIR/base-updates.tsv" ]] \
+            || die "base payload base-updates.tsv is not a regular file (or is a broken symlink): $PAYLOAD_DIR/base-updates.tsv"
+        cp -aL -- "$PAYLOAD_DIR/base-updates.tsv" "$tree/base-updates.tsv" || die "failed to copy base-updates.tsv"
     fi
     if [[ "$NO_SHARED" -eq 0 && -d /srv/shared ]]; then
+        warn_symlink_derefs "/srv/shared" "/srv/shared"
         rm -rf -- "$tree/shared"
         mkdir -p "$tree/shared"
-        cp -a -- /srv/shared/. "$tree/shared/" || die "failed to copy /srv/shared into payload tree"
-        log "shared/: cloned /srv/shared contents"
+        cp -aL -- /srv/shared/. "$tree/shared/" || die "failed to copy /srv/shared into payload tree"
+        log "shared/: cloned /srv/shared contents (symlinks dereferenced)"
     elif [[ -d "$PAYLOAD_DIR/shared" ]]; then
+        warn_symlink_derefs "payload/shared" "$PAYLOAD_DIR/shared"
         rm -rf -- "$tree/shared"
-        cp -a -- "$PAYLOAD_DIR/shared" "$tree/shared" || die "failed to copy base payload shared/"
+        mkdir -p "$tree/shared"
+        cp -aL -- "$PAYLOAD_DIR/shared/." "$tree/shared/" || die "failed to copy base payload shared/"
         if [[ "$NO_SHARED" -eq 1 ]]; then
-            log "shared/: keeping base payload shared/ (--no-shared)"
+            log "shared/: keeping base payload shared/ (--no-shared; symlinks dereferenced)"
         else
-            log "shared/: /srv/shared not present; keeping base payload shared/"
+            log "shared/: /srv/shared not present; keeping base payload shared/ (symlinks dereferenced)"
         fi
     else
         mkdir -p "$tree/shared"
@@ -2053,6 +2390,7 @@ copy_base_payload() {
     local fdir
     for fdir in ${FILES_DIRS[@]+"${FILES_DIRS[@]}"}; do
         [[ -d "$fdir" ]] || die "--files path is not a directory: $fdir"
+        warn_symlink_derefs "--files $fdir" "$fdir"
         warn_about_dotfiles "$fdir"
         cp -aL -- "$fdir/." "$tree/files/" || die "failed to copy --files $fdir into payload tree"
         log "files/: copied contents of $fdir (symlinks dereferenced)"
@@ -2086,7 +2424,7 @@ copy_selected_debs() {
         [[ -n "$src" && -f "$src" ]] || die "selected package $pkg has no .deb file to copy"
         dest="$tree/debs/$(basename -- "$src")"
         remove_same_package_tree_debs "$tree/debs" "$pkg" "$dest"
-        cp -f -- "$src" "$dest" || die "failed to copy selected deb $src into payload tree"
+        cp -fL -- "$src" "$dest" || die "failed to copy selected deb $src into payload tree"
         TREE_DEB_ENTRIES["$pkg"]="${DEB_VER[$pkg]}"$'\t'"$dest"
         log "deb: $pkg ${DEB_VER[$pkg]} -> $(basename -- "$dest")"
     done
@@ -2139,7 +2477,7 @@ assemble_payload_tree() {
 # ---------------------------------------------------------------------------
 preflight_write() {
     [[ -f "$ISO" ]] || die "ISO not found: $ISO"
-    ISO_BYTES="$(stat -c %s -- "$ISO")" || die "cannot stat ISO: $ISO"
+    ISO_BYTES="$(stat -Lc %s -- "$ISO")" || die "cannot stat ISO: $ISO"
     [[ "$ISO_BYTES" -gt 0 ]] || die "ISO is empty: $ISO"
     [[ -d "$TREE/debs" && -d "$TREE/apps" && -d "$TREE/files" && -d "$TREE/shared" ]] \
         || die "payload tree is incomplete: $TREE"
@@ -2148,10 +2486,10 @@ preflight_write() {
         || die "payload tree Packages.gz is missing or invalid: $TREE/debs/Packages.gz"
     [[ -f "$SCRIPT_DIR/write-usb.sh" ]] \
         || die "write-usb.sh not found beside this script: $SCRIPT_DIR/write-usb.sh"
-    [[ -b "$DEVICE" ]] || die "target device is no longer a block device: $DEVICE"
+    verify_device_identity "payload preflight"
 
     local tree_bytes required
-    tree_bytes="$(dir_bytes "$TREE")"
+    tree_bytes="$(dir_bytes "$TREE" L)"
     required=$(( ISO_BYTES + tree_bytes + SIZE_MARGIN ))
     if (( DEV_BYTES < required )); then
         die "target $DEVICE is too small: $(human_size "$DEV_BYTES") available, need ISO $(human_size "$ISO_BYTES") + payload $(human_size "$tree_bytes") + $(human_size "$SIZE_MARGIN") margin = $(human_size "$required")"
@@ -2163,7 +2501,8 @@ preflight_write() {
 confirm_write() {
     [[ "$YES" -eq 1 ]] && return 0
     [[ "$IS_TTY" -eq 1 ]] || die "refusing to write $DEVICE without --yes in non-interactive mode"
-    local msg="About to ERASE ALL DATA on $DEVICE and write the replicated Edumintation stick."
+    local dev_summary="model: ${DEV_MODEL:-unknown}, serial: ${DEV_SERIAL:-unknown}, size: $(human_size "$DEV_BYTES") ($DEV_BYTES bytes)"
+    local msg="About to ERASE ALL DATA on $DEVICE ($dev_summary) and write the replicated Edumintation stick."
     msg="$msg"$'\n'"ISO: $ISO"$'\n'"Payload: $TREE"$'\n'"Selected packages: ${#FINAL_SELECTED[@]}"
     if [[ -n "$PICKER" ]]; then
         compute_dialog_dims
@@ -2172,7 +2511,7 @@ confirm_write() {
     else
         printf 'replicate-usb: %s\n' "$msg" >&2
         local ans
-        printf 'replicate-usb: Write to %s and ERASE ALL DATA? [y/N] ' "$DEVICE" >&2
+        printf 'replicate-usb: Write to %s (%s) and ERASE ALL DATA? [y/N] ' "$DEVICE" "$dev_summary" >&2
         IFS= read -r ans || ans=""
         case "$ans" in
             y|Y|yes|YES) ;;
@@ -2287,9 +2626,10 @@ dry_run_report() {
     fi
 
     if ((${#FILES_DIRS[@]})); then
-        log "dry-run: files plan: copy into MINT_DATA/files/ (symlinks dereferenced):"
+        log "dry-run: files plan: copy into MINT_DATA/files/ (symlinks dereferenced with a warning):"
         for fdir in "${FILES_DIRS[@]}"; do
             [[ -d "$fdir" ]] || die "--files path is not a directory: $fdir"
+            warn_symlink_derefs "--files $fdir" "$fdir"
             warn_about_dotfiles "$fdir"
             log "  $fdir ($(human_size "$(dir_bytes "$fdir" L)"))"
         done
@@ -2335,7 +2675,7 @@ main() {
         die_usage "--device /dev/sdX is required (try --help)"
     fi
 
-    ISO_BYTES="$(stat -c %s -- "$ISO")" || die "cannot stat ISO: $ISO"
+    ISO_BYTES="$(stat -Lc %s -- "$ISO")" || die "cannot stat ISO: $ISO"
     [[ "$ISO_BYTES" -gt 0 ]] || die "ISO is empty: $ISO"
 
     WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/replicate-usb.XXXXXX")" \
@@ -2424,6 +2764,9 @@ main() {
     preflight_write
     confirm_write
 
+    # Re-verify the exact device identity after confirmation/wait right before
+    # the destructive handoff; write-usb.sh also re-checks under its lock.
+    verify_device_identity "immediately before invoking write-usb.sh"
     log "invoking $SCRIPT_DIR/write-usb.sh --device $DEVICE --iso $ISO --payload $TREE --yes"
     if ! "$SCRIPT_DIR/write-usb.sh" --device "$DEVICE" --iso "$ISO" --payload "$TREE" --yes; then
         die "write-usb.sh failed; fix the cause and re-run replicate-usb.sh (work tree left at $TREE)"

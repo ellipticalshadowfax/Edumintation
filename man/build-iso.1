@@ -1,4 +1,4 @@
-.TH BUILD-ISO 1 "2026-12-17" "Edumintation" "Mint Autoinstaller Manual"
+.TH BUILD-ISO 1 "2026-12-21" "Edumintation" "Mint Autoinstaller Manual"
 .SH NAME
 build\-iso.sh \- remaster the Linux Mint 22.3 ISO with preseed files and an autoinstall boot entry
 .SH SYNOPSIS
@@ -19,16 +19,24 @@ and verifies the BIOS and UEFI boot images and the preseed file contents of the
 output ISO. The stock casper UUID is read from the ISO's own boot configuration.
 .PP
 Run it from the repository root. The stock ISO, the output ISO and the preseed
-directory are selected with environment variables. The script refuses to build
-if the stock ISO is missing, if the preseed directory is missing or empty, or
-if the output path is the same file as the stock ISO. Missing required tools
-produce install hints. The script requires
+directory are selected with environment variables. Before touching any output
+or work directory the script validates that the mandatory preseed files
+.RB ( mint.seed ,
+.BR preinstall.sh ,
+.BR provision.sh ,
+.BR mint\-driver\-check.sh )
+exist and are non\-empty. It refuses to build if the stock ISO is missing, if
+the preseed directory is missing or empty, if any mandatory preseed file is
+missing/empty, or if the output path is the same file as the stock ISO.
+Missing required tools produce install hints. The script requires
 .BR xorriso ,
 .B python3
 and
 .BR realpath .
 .PP
-It builds to a sibling temporary ISO and moves it over
+Boot verification checks the BIOS and UEFI boot images, a hybrid\-MBR
+partition entry row (not just the MBR header), and the preseed files in the
+output ISO. It builds to a sibling temporary ISO and moves it over
 .B OUT_ISO
 only after all boot and preseed verification checks pass; a failed or
 interrupted rebuild therefore leaves any previous output ISO intact.
@@ -74,7 +82,12 @@ Default stock ISO input.
 .I preseed/
 Preseed files overlaid at
 .IR /preseed ;
-must contain at least one file.
+must contain non\-empty
+.BR mint.seed ,
+.BR preinstall.sh ,
+.BR provision.sh
+and
+.BR mint\-driver\-check.sh .
 .TP
 .I out/linuxmint\-22.3\-autoinstall\.iso
 Default remastered ISO output (about 3.1 GB / 2.9 GiB).
@@ -87,8 +100,9 @@ was requested.
 .TP
 .B 1
 Error: stock ISO not found, required tool missing (with install hint),
-preseed directory missing or empty, ISO build failed, or boot/preseed
-verification failed. A failed rebuild leaves the previous
+preseed directory missing or empty, mandatory preseed file missing/empty, ISO
+build failed, or boot/preseed verification failed (including missing hybrid
+MBR partition entry). A failed rebuild leaves the previous
 .B OUT_ISO
 untouched.
 .TP
@@ -98,7 +112,7 @@ Unknown command\-line argument.
 Build the ISO from the repository root using the default stock ISO location:
 .PP
 .nf
-STOCK_ISO=/path/to/linuxmint-22.3-cinnamon-64bit.iso scripts/build-iso.sh
+scripts/build-iso.sh
 .fi
 .PP
 Build from an ISO under your home directory and write to a chosen output path:

@@ -42,6 +42,16 @@ Copies staged changes from staging/ onto the mounted MINT_DATA partition in plac
 
 Environment:
   STAGING=DIR     staging directory (default: <repo>/staging; override with --staging)
+  EDUMINTATION_USB_LOCK_DIR=DIR
+                  directory whose inode is flock(2)-locked read-only (fd 9, no
+                  lock file created) to serialize writers with write-usb.sh
+                  (default: /run/lock; if /run/lock is missing the lock falls
+                  back to /tmp, which is shared with any other flock user of
+                  /tmp)
+  EDUMINTATION_USB_LOCK=DIR|PATH
+                  legacy alias: an existing directory is used directly; a
+                  legacy lock-file path locks its parent directory instead
+                  (no lock file is created either way)
 
 Notes:
   Sync is in-place: no formatting, no ISO writes. It uses rsync --delete for
@@ -93,12 +103,143 @@ while [ $# -gt 0 ]; do
 done
 
 log() { echo "sync-to-stick: $*"; }
+warn() { echo "sync-to-stick: WARNING: $*" >&2; }
 die() { echo "sync-to-stick: ERROR: $*" >&2; exit 1; }
+
+# Serialize writers across processes (write-usb.sh, sync-to-stick.sh, etc.).
+# The lock is flock(2) on a stable directory inode (default /run/lock), opened
+# read-only on fd 9: no lock file is created, truncated, written or chowned, so
+# an unprivileged process cannot unlink a separate lock inode out from under
+# root and there is no symlink/check-then-open race. Directory entries cannot
+# be removed while the directory itself is flocked, and both root and non-root
+# writers open the same inode. The fd stays open for the lifetime of the
+# process; validation and all writes happen while it is held. Fails fast if
+# held.
+acquire_usb_lock() {
+    local dir="" legacy="" parent=""
+    command -v flock >/dev/null 2>&1 \
+        || die "flock is required for safe cross-process locking (install: sudo apt-get install util-linux)"
+    if [ -n "${EDUMINTATION_USB_LOCK_DIR:-}" ]; then
+        dir="$EDUMINTATION_USB_LOCK_DIR"
+        [ -d "$dir" ] || die "EDUMINTATION_USB_LOCK_DIR is not an existing directory: $dir"
+    elif [ -n "${EDUMINTATION_USB_LOCK:-}" ]; then
+        legacy="$EDUMINTATION_USB_LOCK"
+        if [ -d "$legacy" ]; then
+            dir="$legacy"
+        else
+            parent="$(dirname -- "$legacy")"
+            [ -d "$parent" ] || die "EDUMINTATION_USB_LOCK=$legacy is not a directory and its parent $parent is not a directory; set EDUMINTATION_USB_LOCK_DIR to an existing directory"
+            dir="$parent"
+            log "WARNING: EDUMINTATION_USB_LOCK=$legacy is a legacy lock-file path; locking its parent directory $dir instead (set EDUMINTATION_USB_LOCK_DIR to choose a directory)"
+        fi
+    else
+        dir="/run/lock"
+        if [ ! -d "$dir" ]; then
+            log "WARNING: lock directory /run/lock is missing; falling back to /tmp (shared with other flock users on this host)"
+            dir="/tmp"
+        fi
+    fi
+    { exec 9<"$dir"; } 2>/dev/null \
+        || die "cannot open lock directory $dir read-only for USB writer locking"
+    if ! flock -n 9; then
+        die "another Edumintation writer holds the USB lock on directory $dir; wait for it to finish and retry"
+    fi
+    USB_LOCK_DIR="$dir"
+    log "acquired USB writer lock on directory: $dir"
+}
+
+# Validate symlinks reachable from staged inputs and warn before copying them
+# onto FAT32 MINT_DATA. Symlinks to regular files/directories are allowed and
+# will be dereferenced (FAT32 cannot store links, so copies contain regular
+# files/directories). Broken links, symlink loops, and links to special files
+# (devices/FIFOs/sockets) are refused with the link and target named. A warning
+# summary lists the count and first 20 path -> target samples.
+declare -A SYMLINK_WARNED_PATHS=()
+warn_symlink_derefs() {
+    local label="$1"; shift
+    local path link target parent_real target_real type rerr special sample
+    local scan_tmp scan_err rc
+    local -a samples=()
+    local count=0 shown=0
+    for path in "$@"; do
+        [[ -e "$path" || -L "$path" ]] || continue
+        if [[ -n "${SYMLINK_WARNED_PATHS[$path]:-}" ]]; then continue; fi
+        SYMLINK_WARNED_PATHS["$path"]=1
+        scan_tmp="$(mktemp "${TMPDIR:-/tmp}/edumintation-symlink-scan.XXXXXX")" \
+            || die "$label: could not create temporary file to scan symlinks under $path"
+        rc=0
+        scan_err="$(find -L "$path" -xtype l -print0 2>&1 > "$scan_tmp")" || rc=$?
+        if (( rc != 0 )); then
+            rm -f -- "$scan_tmp"
+            if [[ "$scan_err" == *"loop detected"* || "$scan_err" == *"symbolic links"* ]]; then
+                die "$label: refusing symlink loop under $path: ${scan_err:-loop detected}"
+            fi
+            die "$label: cannot scan symlinks under $path: ${scan_err:-find failed}"
+        fi
+        while IFS= read -r -d '' link; do
+            target="$(readlink -- "$link" 2>/dev/null || echo '?')"
+            if [[ ! -e "$link" ]]; then
+                rerr="$(realpath -e -- "$link" 2>&1 >/dev/null || true)"
+                rm -f -- "$scan_tmp"
+                if [[ "$rerr" == *"Too many levels"* || "$rerr" == *"symbolic links"* ]]; then
+                    die "$label: refusing symlink loop: $link -> $target (target cannot be resolved)"
+                fi
+                die "$label: refusing broken symlink: $link -> $target (target does not exist; replace it with the real file or remove the link)"
+            fi
+            if [[ -d "$link" ]]; then
+                if ! parent_real="$(realpath -e -- "$(dirname -- "$link")" 2>/dev/null)" \
+                    || ! target_real="$(realpath -e -- "$link" 2>/dev/null)"; then
+                    rm -f -- "$scan_tmp"
+                    die "$label: refusing unresolvable directory symlink: $link -> $target"
+                fi
+                if [[ "$parent_real" == "$target_real" || "$parent_real" == "$target_real"/* ]]; then
+                    rm -f -- "$scan_tmp"
+                    die "$label: refusing directory symlink loop: $link -> $target (resolves to $target_real, an ancestor of $parent_real)"
+                fi
+            elif [[ ! -f "$link" ]]; then
+                type="$(stat -Lc %F -- "$link" 2>/dev/null || echo 'special file')"
+                rm -f -- "$scan_tmp"
+                die "$label: refusing symlink to non-regular/non-directory special file ($type): $link -> $target"
+            fi
+            count=$((count + 1))
+            if (( shown < 20 )); then
+                samples+=("  $link -> $target")
+                shown=$((shown + 1))
+            fi
+        done < "$scan_tmp"
+        rm -f -- "$scan_tmp"
+        special="$(find -L "$path" \( -type b -o -type c -o -type p -o -type s \) -print -quit 2>/dev/null || true)"
+        if [[ -n "$special" ]]; then
+            die "$label: refusing special file (device/FIFO/socket) in source: $special"
+        fi
+        if (( count > 0 )); then
+            warn "$label: $count symlink(s) will be dereferenced when copying to FAT32 (targets become regular files/directories):"
+            for sample in "${samples[@]}"; do
+                printf '%s\n' "$sample" >&2
+            done
+            if (( count > shown )); then
+                warn "  ... $((count - shown)) more symlink(s) not listed"
+            fi
+            count=0
+            shown=0
+            samples=()
+        fi
+    done
+}
 
 command -v rsync >/dev/null 2>&1 || die "rsync is required (install: sudo apt-get install rsync)"
 command -v findmnt >/dev/null 2>&1 || die "findmnt is required (install: sudo apt-get install util-linux)"
 
 [ -d "$STAGING" ] || die "staging directory not found: $STAGING (create it with: mkdir -p staging/files staging/shared staging/debs staging/apps, or pass --staging DIR / set STAGING=DIR)"
+
+warn_symlink_derefs "staging/files" "$STAGING/files"
+warn_symlink_derefs "staging/shared" "$STAGING/shared"
+warn_symlink_derefs "staging/apps" "$STAGING/apps"
+warn_symlink_derefs "staging/debs" "$STAGING/debs"
+
+if [ "$DRY_RUN" -eq 0 ]; then
+    acquire_usb_lock
+fi
 
 if [ -z "$MOUNT" ]; then
     AUTO_MOUNT=""
@@ -135,8 +276,9 @@ if [ "$FS_LABEL" != "MINT_DATA" ]; then
     die "$MOUNT is not labelled MINT_DATA (found: ${FS_LABEL:-none}); refusing to sync"
 fi
 
-# -L dereferences symlinks in staging so symlinked folders/files from elsewhere on
-# the share are copied as real files (FAT32 MINT_DATA cannot store symlinks).
+# Dereference symlinks in staged inputs so symlinked folders/files from
+# elsewhere on the share are copied as real files (FAT32 MINT_DATA cannot store
+# symlinks); warn_symlink_derefs above already validated and warned about them.
 RSYNC_OPTS=(-rtL --no-perms --no-owner --no-group --modify-window=2)
 RSYNC_DRY_OPTS=("${RSYNC_OPTS[@]}" --dry-run --itemize-changes)
 if [ "$DRY_RUN" = 1 ]; then
@@ -289,11 +431,11 @@ for appdir in "$STAGING/apps"/*/; do
     if [ "$DRY_RUN" = 0 ]; then
         mkdir -p "$dest"
         # Replace old archives of the same kind so provision.sh picks the new one.
-        old_appimages="$(find "$appdir" -maxdepth 1 -type f -iname '*.AppImage' -print -quit 2>/dev/null || true)"
+        old_appimages="$(find -L "$appdir" -maxdepth 1 -type f -iname '*.AppImage' -print -quit 2>/dev/null || true)"
         if [ -n "$old_appimages" ]; then
             rm -f "$dest"/*.AppImage
         fi
-        old_archives="$(find "$appdir" -maxdepth 1 -type f \( -iname '*.txz' -o -iname '*.tar.gz' -o -iname '*.tar.xz' \) -print -quit 2>/dev/null || true)"
+        old_archives="$(find -L "$appdir" -maxdepth 1 -type f \( -iname '*.txz' -o -iname '*.tar.gz' -o -iname '*.tar.xz' \) -print -quit 2>/dev/null || true)"
         if [ -n "$old_archives" ]; then
             rm -f "$dest"/*.txz "$dest"/*.tar.gz "$dest"/*.tar.xz
         fi
@@ -325,10 +467,14 @@ elif [ "${#deb_files[@]}" -gt 0 ]; then
         "$PROJECT_DIR/scripts/refresh-payload.sh" "${args[@]}" \
             || die "refresh-payload.sh failed while resolving staged .deb dependencies; $MOUNT/debs was not updated"
         log "copying updated repo index + extra packages -> $MOUNT/debs/"
+        warn_symlink_derefs "payload/debs" "$PROJECT_DIR/payload/debs"
         rsync "${RSYNC_OPTS[@]}" "$PROJECT_DIR/payload/debs/" "$MOUNT/debs/" \
             || die "rsync failed: $PROJECT_DIR/payload/debs/ -> $MOUNT/debs/ (check free space on $MOUNT and re-run)"
-        if [ -f "$PROJECT_DIR/payload/extra-packages.txt" ]; then
-            cp -f "$PROJECT_DIR/payload/extra-packages.txt" "$MOUNT/extra-packages.txt" \
+        if [ -f "$PROJECT_DIR/payload/extra-packages.txt" ] || [ -L "$PROJECT_DIR/payload/extra-packages.txt" ]; then
+            warn_symlink_derefs "payload/extra-packages.txt" "$PROJECT_DIR/payload/extra-packages.txt"
+            [ -f "$PROJECT_DIR/payload/extra-packages.txt" ] \
+                || die "payload/extra-packages.txt is not a regular file (or is a broken symlink): $PROJECT_DIR/payload/extra-packages.txt"
+            cp -fL "$PROJECT_DIR/payload/extra-packages.txt" "$MOUNT/extra-packages.txt" \
                 || die "failed to copy $PROJECT_DIR/payload/extra-packages.txt to $MOUNT/extra-packages.txt"
             log "extra packages: $(tr '\n' ' ' < "$MOUNT/extra-packages.txt")"
         fi

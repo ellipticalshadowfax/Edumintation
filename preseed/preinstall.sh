@@ -20,9 +20,71 @@ set -u
 export LC_ALL=C.UTF-8
 export LANG=C.UTF-8
 
-LOG="/tmp/preinstall.log"
-: > "$LOG" 2>/dev/null || true
-chmod 600 "$LOG" 2>/dev/null || true
+# Private, symlink-safe diagnostics directory/log: mktemp -d is created 0700
+# and the log file is created with O_EXCL (0600) inside it, so a pre-existing
+# fixed-path /tmp/preinstall.log symlink or writable file cannot redirect
+# root's output.  Error dialogs report the actual $LOG path.  On a clean exit
+# the private directory is removed; on a fatal (non-zero) exit the directory
+# and log are retained for diagnostics because the error dialogs point at
+# $LOG.  Leftover dirs from earlier runs are pruned at startup (only real
+# directories matching mint-preinstall.*, owned by this euid, mode 0700, never
+# the current one or symlinks).
+PREINSTALL_TMP=""
+LOG="/dev/null"
+if command -v mktemp >/dev/null 2>&1; then
+    PREINSTALL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/mint-preinstall.XXXXXX" 2>/dev/null || true)"
+fi
+if [ -n "$PREINSTALL_TMP" ] && [ -d "$PREINSTALL_TMP" ]; then
+    chmod 0700 "$PREINSTALL_TMP" 2>/dev/null || true
+    LOG="$(mktemp "${PREINSTALL_TMP}/preinstall.log.XXXXXX" 2>/dev/null || true)"
+    if [ -n "$LOG" ] && [ -f "$LOG" ]; then
+        chmod 0600 "$LOG" 2>/dev/null || true
+    else
+        LOG="$PREINSTALL_TMP/preinstall.log"
+        (umask 077; : > "$LOG") 2>/dev/null || LOG="/dev/null"
+        if [ "$LOG" != "/dev/null" ]; then
+            chmod 0600 "$LOG" 2>/dev/null || true
+        fi
+    fi
+fi
+
+# Remove abandoned private dirs from earlier runs.  Conservative: only real
+# directories named mint-preinstall.* directly under TMPDIR or /tmp, owned by
+# this euid, mode 0700, and never the current PREINSTALL_TMP (or a symlink).
+prune_stale_preinstall_dirs() {
+    local base d uid
+    uid="$(id -u 2>/dev/null || echo 0)"
+    for base in "${TMPDIR:-/tmp}" /tmp; do
+        [ -d "$base" ] || continue
+        for d in "$base"/mint-preinstall.*; do
+            [ -d "$d" ] && [ ! -L "$d" ] || continue
+            [ -n "${PREINSTALL_TMP:-}" ] && [ "$d" = "$PREINSTALL_TMP" ] && continue
+            [ "$(stat -c %u -- "$d" 2>/dev/null || echo x)" = "$uid" ] || continue
+            [ "$(stat -c %a -- "$d" 2>/dev/null || echo x)" = "700" ] || continue
+            rm -rf -- "$d" 2>/dev/null || true
+        done
+    done
+}
+
+# On success remove the private temp dir/log; on failure keep them so the
+# $LOG path shown in error dialogs still resolves.  trap - EXIT makes this
+# idempotent and does not disturb any other handler.  set -e safe: all
+# cleanup commands tolerate failure.
+preinstall_cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [ -n "${PREINSTALL_TMP:-}" ] && [ -d "$PREINSTALL_TMP" ] && [ ! -L "$PREINSTALL_TMP" ]; then
+        if [ "$rc" -eq 0 ]; then
+            rm -rf -- "$PREINSTALL_TMP" 2>/dev/null || true
+        else
+            printf '%s [preinstall] Log retained for diagnostics: %s\n' \
+                "$(date '+%Y-%m-%d %H:%M:%S')" "${LOG:-unknown}" 2>/dev/null || true
+        fi
+    fi
+}
+
+prune_stale_preinstall_dirs
+trap preinstall_cleanup EXIT
 exec >>"$LOG" 2>&1
 
 export DEBIAN_FRONTEND=noninteractive
@@ -51,19 +113,22 @@ trim() {
 # ---------------------------------------------------------------------------
 # early_command runs under the partman debconf frontend: the debconf protocol
 # channel is inherited as fd 3 (write) + stdin (reply), with DEBIAN_HAS_FRONTEND
-# and DEBCONF_REDIR exported.  The d-i helpers /bin/debconf-set and
-# /bin/debconf-get source confmodule and use that live channel.  Do NOT use
-# debconf-communicate / debconf-set-selections here: they try to open the
-# debconf database directly and fail while Ubiquity holds it locked.
+# and DEBCONF_REDIR exported.  The d-i helper /bin/debconf-set sources confmodule
+# and uses that live channel.  Do NOT use debconf-communicate /
+# debconf-set-selections for writes here: they try to open the debconf database
+# directly and fail while Ubiquity holds it locked.
+#
+# Do NOT use /bin/debconf-get for reads either: its #!/bin/sh script ends with
+# `echo "$RET"`, and dash's echo interprets backslashes and leading -n,
+# corrupting values containing literal `\n`, `\t`, or `-n`.  get_debconf reads
+# RET with printf over the live channel (or parses debconf-communicate's
+# escaped reply) instead.
 DEBCONF_SET=""
-DEBCONF_GET=""
 locate_debconf_helpers() {
     local p
     for p in /bin/debconf-set /usr/bin/debconf-set /usr/lib/ubiquity/bin/debconf-set; do
         if [ -x "$p" ]; then
             DEBCONF_SET="$p"
-            DEBCONF_GET="${p%set}get"
-            [ -x "$DEBCONF_GET" ] || DEBCONF_GET=""
             return 0
         fi
     done
@@ -162,20 +227,64 @@ set_debconf() {
     set_debconf_pipe "$key" "$value" "$type"
 }
 
+# Read a debconf value over the inherited live frontend channel.  The child
+# sources confmodule, negotiates escape (decoded by confmodule itself), and
+# writes $RET with printf (never shell echo), so literal backslashes and
+# leading '-' survive.
+get_debconf_channel() {
+    local key="$1"
+    sh -c '
+        . /usr/share/debconf/confmodule
+        db_capb escape >/dev/null 2>&1 || exit 1
+        db_get "$1" || exit 1
+        printf "%s" "$RET"
+    ' sh "$key" 2>>"$LOG"
+}
+
+# Fallback when no live frontend channel is inherited: query debconf-communicate
+# directly, negotiate escape, and decode either raw (code 0) or escaped
+# (code 1: backslash/newline escaping, debconf-escape -u) responses.  The value
+# is never passed through shell echo.
+get_debconf_communicate() {
+    local key="$1" reply last_line code value
+    command -v debconf-communicate >/dev/null 2>&1 || return 1
+    reply="$(printf 'CAPB escape\nGET %s\n' "$key" | debconf-communicate ubiquity 2>>"$LOG" || true)"
+    last_line="$(printf '%s\n' "$reply" | tail -n 1)"
+    code="${last_line%% *}"
+    value="${last_line#* }"
+    case "$code" in
+        0)
+            printf '%s' "$value"
+            return 0
+            ;;
+        1)
+            if command -v debconf-escape >/dev/null 2>&1; then
+                printf '%s' "$value" | debconf-escape -u
+                return 0
+            fi
+            log "ERROR: debconf-escape unavailable to decode escaped debconf reply for $key"
+            return 1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 get_debconf() {
-    local key="$1" reply val
-    if [ -n "$DEBCONF_GET" ]; then
-        if val="$("$DEBCONF_GET" "$key" 2>>"$LOG")"; then
+    local key="$1" val
+    if [ -n "${DEBIAN_HAS_FRONTEND:-}" ] && [ -n "${DEBCONF_REDIR:-}" ]; then
+        if val="$(get_debconf_channel "$key")"; then
             printf '%s\n' "$val"
             return 0
         fi
-        return 1
+        log "WARNING: live debconf GET failed for $key; trying debconf-communicate fallback"
     fi
-    reply="$(printf 'GET %s\n' "$key" | debconf-communicate ubiquity 2>/dev/null)"
-    case "$reply" in
-        0\ *) printf '%s\n' "${reply#0 }"; return 0 ;;
-        *) return 1 ;;
-    esac
+    if val="$(get_debconf_communicate "$key")"; then
+        printf '%s\n' "$val"
+        return 0
+    fi
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -290,9 +399,13 @@ DISK_DETAILS=()
 DISK_SERIALS=()
 DISK_BYTES=()
 
-# Disk-size policy for Edumintation.  A working install needs roughly the
-# installer ISO (~3 GB) + offline payload (~2 GB) + working margin; below
-# 8 GiB we refuse, and 8-16 GiB earns a warning (16 GB+ recommended).
+# Disk-size policy for Edumintation.  The installed Linux Mint base filesystem
+# alone is 8,354,459,648 bytes (~7.78 GiB; see /casper/filesystem.size on the
+# ISO), so 8 GiB is a hard floor: smaller disks cannot hold even the base OS.
+# 16 GiB+ is recommended because offline provisioning also needs the ~1.7 GB
+# payload and retains the ISO + deployment payload (~4.8 GB) under
+# /var/lib/edumintation for cloning.  8-16 GiB is warned and permitted only
+# with explicit confirmation.
 MIN_DISK_BYTES=$((8 * 1024 * 1024 * 1024))
 RECOMMENDED_DISK_BYTES=$((16 * 1024 * 1024 * 1024))
 
@@ -411,6 +524,195 @@ disk_index() {
 }
 
 # ---------------------------------------------------------------------------
+# MINT_DATA payload preflight (read-only; before any erase confirmation)
+# ---------------------------------------------------------------------------
+# scripts/write-usb.sh adds a FAT32 partition labelled MINT_DATA on the same
+# USB stick (usually partition 3, the first free MBR/GPT slot) and copies
+# payload/, the ISO file copy under ISO/ and tools/ onto it.  provision.sh
+# fails later unless MINT_DATA/debs/Packages.gz and the required app payloads
+# and ISO copy are present, so verify those before the installer offers to
+# erase a target disk.  The partition is only inspected read-only; every mount
+# created here is unmounted and its private mount point removed on all paths.
+PREFLIGHT_ERROR=""
+PREFLIGHT_MNT=""
+PREFLIGHT_OWN_MNT=""
+PREFLIGHT_MOUNTED_BY_US=0
+
+preflight_cleanup() {
+    if [ "${PREFLIGHT_MOUNTED_BY_US:-0}" = "1" ] && [ -n "${PREFLIGHT_OWN_MNT:-}" ]; then
+        umount "$PREFLIGHT_OWN_MNT" >>"$LOG" 2>&1 || true
+        PREFLIGHT_MOUNTED_BY_US=0
+    fi
+    if [ -n "${PREFLIGHT_OWN_MNT:-}" ] && [ -d "$PREFLIGHT_OWN_MNT" ]; then
+        rmdir "$PREFLIGHT_OWN_MNT" 2>/dev/null || true
+    fi
+    PREFLIGHT_OWN_MNT=""
+    PREFLIGHT_MNT=""
+}
+
+preflight_fail() {
+    PREFLIGHT_ERROR="$*"
+    log "MINT_DATA preflight FAILED: $*"
+    preflight_cleanup
+    return 1
+}
+
+# Succeed and print the first non-empty regular file under $dir matching one of
+# the depth<=2 glob patterns.  Uses bash globbing (no find dependency).
+payload_has_file() {
+    local dir="$1" pat f old_nullglob old_nocaseglob rc=1
+    shift
+    [ -d "$dir" ] || return 1
+    old_nullglob="$(shopt -p nullglob 2>/dev/null || true)"
+    old_nocaseglob="$(shopt -p nocaseglob 2>/dev/null || true)"
+    shopt -s nullglob nocaseglob
+    for pat in "$@"; do
+        for f in "$dir"/$pat; do
+            if [ -f "$f" ] && [ -s "$f" ]; then
+                printf '%s\n' "$f"
+                rc=0
+                break 2
+            fi
+        done
+    done
+    eval "$old_nullglob" 2>/dev/null || true
+    eval "$old_nocaseglob" 2>/dev/null || true
+    return "$rc"
+}
+
+preflight_mint_data() {
+    local dev="" wait_i existing="" own_mnt="" mnt="" app appfile calibre_file iso_file
+    PREFLIGHT_ERROR=""
+    PREFLIGHT_MNT=""
+    PREFLIGHT_OWN_MNT=""
+    PREFLIGHT_MOUNTED_BY_US=0
+
+    # Locate by label the same way provision.sh does, waiting briefly for udev
+    # in case the USB stick's partitions are still being probed at boot.
+    for wait_i in 1 2 3 4 5 6 7 8 9 10; do
+        if [ -e /dev/disk/by-label/MINT_DATA ]; then
+            dev="$(readlink -f /dev/disk/by-label/MINT_DATA 2>/dev/null || true)"
+        fi
+        if [ -z "$dev" ] && command -v blkid >/dev/null 2>&1; then
+            dev="$(blkid -L MINT_DATA 2>/dev/null || true)"
+        fi
+        if [ -z "$dev" ] && command -v lsblk >/dev/null 2>&1; then
+            dev="$(lsblk -nrpo NAME,LABEL 2>/dev/null | awk '$2 == "MINT_DATA" { print $1; exit }' || true)"
+        fi
+        if [ -n "$dev" ] && [ -b "$dev" ]; then
+            break
+        fi
+        dev=""
+        sleep 0.5 2>/dev/null || sleep 1 2>/dev/null || true
+    done
+    if [ -z "$dev" ] || [ ! -b "$dev" ]; then
+        preflight_fail "MINT_DATA partition (label MINT_DATA) was not found on any block device. The stick may not have been built with scripts/write-usb.sh, its MINT_DATA partition may be missing, or the stick is not connected."
+        return 1
+    fi
+    log "MINT_DATA preflight device: $dev"
+
+    # Reuse an existing mount if one is present; otherwise mount read-only at a
+    # private mktemp directory.
+    if command -v findmnt >/dev/null 2>&1; then
+        existing="$(findmnt -nro TARGET -S "$dev" 2>/dev/null | head -n 1 || true)"
+    else
+        existing="$(awk -v d="$dev" '$1 == d { print $2; exit }' /proc/mounts 2>/dev/null || true)"
+    fi
+    if [ -n "$existing" ] && [ -d "$existing" ]; then
+        mnt="$existing"
+        log "MINT_DATA preflight using existing mount at $mnt"
+    else
+        if ! command -v mktemp >/dev/null 2>&1; then
+            preflight_fail "mktemp is unavailable; cannot create a private mount point to check MINT_DATA."
+            return 1
+        fi
+        own_mnt="$(mktemp -d "${TMPDIR:-/tmp}/mint-preflight.XXXXXX" 2>/dev/null || true)"
+        if [ -z "$own_mnt" ] || [ ! -d "$own_mnt" ]; then
+            preflight_fail "Could not create a temporary mount point to check MINT_DATA."
+            return 1
+        fi
+        chmod 0700 "$own_mnt" 2>/dev/null || true
+        PREFLIGHT_OWN_MNT="$own_mnt"
+        mnt="$own_mnt"
+        if ! mount -t vfat -o ro,uid=0,gid=0,utf8=1 "$dev" "$mnt" >>"$LOG" 2>&1; then
+            log "MINT_DATA preflight: mount -t vfat -o ro,uid=0,gid=0,utf8=1 failed; retrying with mount -t vfat -o ro"
+            if ! mount -t vfat -o ro "$dev" "$mnt" >>"$LOG" 2>&1; then
+                log "MINT_DATA preflight: mount -t vfat -o ro failed; retrying with mount -o ro"
+                if ! mount -o ro "$dev" "$mnt" >>"$LOG" 2>&1; then
+                    preflight_fail "Could not mount the MINT_DATA partition $dev read-only: the filesystem may be damaged or unsupported."
+                    return 1
+                fi
+            fi
+        fi
+        PREFLIGHT_MOUNTED_BY_US=1
+        log "MINT_DATA preflight mounted $dev read-only at $mnt"
+    fi
+    PREFLIGHT_MNT="$mnt"
+
+    if [ ! -d "$mnt" ] || [ ! -r "$mnt" ] || [ ! -x "$mnt" ]; then
+        preflight_fail "MINT_DATA mount point $mnt is not readable."
+        return 1
+    fi
+
+    if [ ! -d "$mnt/debs" ]; then
+        preflight_fail "MINT_DATA ($mnt) has no debs/ directory: the offline APT repository payload is missing."
+        return 1
+    fi
+    if [ ! -f "$mnt/debs/Packages.gz" ] || [ ! -r "$mnt/debs/Packages.gz" ] || [ ! -s "$mnt/debs/Packages.gz" ]; then
+        preflight_fail "MINT_DATA/debs/Packages.gz is missing, unreadable, or empty: the local APT repository index is not present."
+        return 1
+    fi
+    if command -v gzip >/dev/null 2>&1; then
+        if ! gzip -t "$mnt/debs/Packages.gz" >>"$LOG" 2>&1; then
+            preflight_fail "MINT_DATA/debs/Packages.gz is corrupt (gzip integrity test failed)."
+            return 1
+        fi
+    else
+        log "WARNING: gzip not available; skipping gzip -t integrity check on MINT_DATA/debs/Packages.gz"
+    fi
+    log "MINT_DATA preflight: debs/Packages.gz present and readable"
+
+    for app in verdad freecad prusaslicer; do
+        if ! appfile="$(payload_has_file "$mnt/apps/$app" '*.AppImage' '*/*.AppImage' || true)" || [ -z "$appfile" ]; then
+            preflight_fail "Required application payload missing: no non-empty *.AppImage found under MINT_DATA/apps/$app/ (run scripts/refresh-payload.sh and rewrite the stick with scripts/write-usb.sh)."
+            return 1
+        fi
+        log "MINT_DATA preflight: apps/$app present ($appfile)"
+    done
+    if ! calibre_file="$(payload_has_file "$mnt/apps/calibre" \
+            '*.txz' '*/*.txz' '*.tar.xz' '*/*.tar.xz' '*.tar.gz' '*/*.tar.gz' \
+            '*.tgz' '*/*.tgz' '*.tar.bz2' '*/*.tar.bz2' '*.tar' '*/*.tar' || true)" || [ -z "$calibre_file" ]; then
+        preflight_fail "Required application payload missing: no non-empty Calibre tarball (*.txz, *.tar.xz, *.tar.gz, *.tgz, *.tar.bz2, *.tar) found under MINT_DATA/apps/calibre/."
+        return 1
+    fi
+    log "MINT_DATA preflight: apps/calibre present ($calibre_file)"
+
+    if ! iso_file="$(payload_has_file "$mnt/ISO" '*.iso' || true)" || [ -z "$iso_file" ]; then
+        preflight_fail "MINT_DATA/ISO/ contains no non-empty *.iso file: offline provisioning cannot retain the installer ISO for cloning (rewrite the stick with scripts/write-usb.sh)."
+        return 1
+    fi
+    log "MINT_DATA preflight: ISO copy present ($iso_file)"
+
+    if [ -e "$mnt/.edumintation-payload" ]; then
+        log "MINT_DATA preflight: payload marker .edumintation-payload present"
+    fi
+    if [ ! -d "$mnt/tools" ]; then
+        log "WARNING: MINT_DATA/tools/ is missing; provisioning will retain an empty tools/ directory for cloning"
+    else
+        log "MINT_DATA preflight: tools/ present"
+    fi
+    if [ ! -d "$mnt/files" ]; then
+        log "WARNING: MINT_DATA/files/ is missing; no extra user files will be copied"
+    fi
+    if [ ! -d "$mnt/shared" ]; then
+        log "WARNING: MINT_DATA/shared/ is missing; /srv/shared will be empty"
+    fi
+
+    preflight_cleanup
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # zenity exit-status helpers
 #   zenity returns 0 on OK, 1 on Cancel/close and other codes on dialog
 #   failures.  Operator cancel and a broken dialog must not be conflated.
@@ -419,23 +721,23 @@ zenity_failure_abort() {
     local rc="$1" what="$2"
     log "ERROR: zenity failed during $what (rc=$rc)"
     zenity --error --title "Dialog Error" --width 540 \
-        --text "The \"$what\" dialog could not be displayed (zenity exit code $rc).\n\nSetup stopped before any disk was modified.\nDetails: /tmp/preinstall.log (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
+        --text "The \"$what\" dialog could not be displayed (zenity exit code $rc).\n\nSetup stopped before any disk was modified.\nDetails: $LOG (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
     abort_install "zenity failed during $what (rc=$rc)"
 }
 
 show_validation_errors() {
-    local title="$1" e rc
+    local title="$1" e rc msg
     shift
-    {
+    msg="$({
         printf '<b>Please correct the following:</b>\n\n'
         for e in "$@"; do
             printf -- '- %s\n' "$(escape_pango "$e")"
         done
         printf '\nNothing has been written to disk yet.\n'
-        printf 'Details: /tmp/preinstall.log (console: Ctrl+Alt+F2).\n'
-    } > /tmp/preinstall-form-errors.txt || true
+        printf 'Details: %s (console: Ctrl+Alt+F2).\n' "$LOG"
+    })"
     zenity --error --title "$title" --width 620 \
-        --text "$(cat /tmp/preinstall-form-errors.txt 2>/dev/null)" >/dev/null 2>&1
+        --text "$msg" >/dev/null 2>&1
     rc=$?
     if [ "$rc" -gt 1 ]; then
         log "ERROR: zenity validation error dialog failed (rc=$rc)"
@@ -556,7 +858,7 @@ check_disk_capacity() {
     if [ "$bytes" -le 0 ]; then
         log "Refusing disk $dev: could not determine its size"
         zenity --error --title "Unknown Disk Size" --width 560 \
-            --text "<b>This disk's size could not be determined.</b>\\n\\nDevice: $(escape_pango "$dev")\\nReported size: $(escape_pango "${size:-unknown}")\\n\\nEdumintation will not erase a disk whose capacity it cannot verify. Please choose a different disk.\\n\\nDetails: /tmp/preinstall.log (console: Ctrl+Alt+F2)." >/dev/null 2>&1
+            --text "<b>This disk's size could not be determined.</b>\\n\\nDevice: $(escape_pango "$dev")\\nReported size: $(escape_pango "${size:-unknown}")\\n\\nEdumintation will not erase a disk whose capacity it cannot verify. Please choose a different disk.\\n\\nDetails: $LOG (console: Ctrl+Alt+F2)." >/dev/null 2>&1
         rc=$?
         if [ "$rc" -gt 1 ]; then
             log "WARNING: zenity unknown-size dialog failed (rc=$rc)"
@@ -564,9 +866,9 @@ check_disk_capacity() {
         return 1
     fi
     if [ "$bytes" -lt "$MIN_DISK_BYTES" ]; then
-        log "Refusing too-small disk $dev ($size, $bytes bytes < 8 GiB)"
-        zenity --error --title "Disk Too Small" --width 580 \
-            --text "<b>This disk is too small for Edumintation.</b>\n\nDevice: $(escape_pango "$dev")\nSize: $(escape_pango "$size")\n\nAt least 8 GiB is required (installer ISO ~3 GB + offline payload ~2 GB + working margin). 16 GB or larger is recommended.\n\nPlease choose a different disk." >/dev/null 2>&1
+        log "Refusing too-small disk $dev ($size, $bytes bytes < 8 GiB hard floor: base filesystem is ~7.78 GiB)"
+        zenity --error --title "Disk Too Small" --width 620 \
+            --text "<b>This disk is too small to hold even the base system.</b>\n\nDevice: $(escape_pango "$dev")\nSize: $(escape_pango "$size")\n\nEdumintation requires at least 8 GiB: the installed Linux Mint base filesystem alone is about 7.78 GiB (8,354,459,648 bytes), before the offline payload (~1.7 GB) or the retained deployment copy for cloning (~4.8 GB). 16 GB or larger is recommended.\n\nPlease choose a different disk." >/dev/null 2>&1
         rc=$?
         if [ "$rc" -gt 1 ]; then
             log "WARNING: zenity too-small dialog failed (rc=$rc)"
@@ -575,14 +877,14 @@ check_disk_capacity() {
     fi
 
     if [ "$bytes" -gt 0 ] && [ "$bytes" -lt "$RECOMMENDED_DISK_BYTES" ]; then
-        log "Warning: disk $dev is $size ($bytes bytes, under 16 GiB recommended)"
+        log "Warning: disk $dev is $size ($bytes bytes, under 16 GiB recommended); base OS allowed with confirmation, provisioning/cloning may not fit"
         while :; do
-            zenity --question --title "Disk Smaller Than Recommended" --width 620 --default-cancel \
-                --ok-label "Use This Disk" --cancel-label "Choose Another Disk" \
-                --text "<b>This disk is smaller than recommended.</b>\n\nDevice: $(escape_pango "$dev")\nSize: $(escape_pango "$size")\n\n16 GB or larger is recommended so the OS, offline payload and cloning copy fit comfortably. 8-16 GiB can work but leaves little free space.\n\nContinue with this disk?"
+            zenity --question --title "Disk Smaller Than Recommended" --width 640 --default-cancel \
+                --ok-label "Use This Disk Anyway" --cancel-label "Choose Another Disk" \
+                --text "<b>This disk is smaller than recommended.</b>\n\nDevice: $(escape_pango "$dev")\nSize: $(escape_pango "$size")\n\nThe base Linux Mint OS install may proceed on this disk, but Edumintation's offline payload/provisioning and cloning require more space: the offline payload is ~1.7 GB and the retained ISO + deployment copy is ~4.8 GB, so 16 GB or larger is recommended. Provisioning may fail or leave little free space.\n\nContinue with this disk anyway?"
             rc=$?
             if [ "$rc" -eq 0 ]; then
-                log "Operator accepted undersized disk $dev ($size)"
+                log "Operator accepted undersized disk $dev ($size) with explicit confirmation"
                 return 0
             fi
             if [ "$rc" -eq 1 ]; then
@@ -631,7 +933,7 @@ choose_disk() {
         selected="$(trim "$selected")"
         if [ -z "$selected" ]; then
             zenity --error --title "No Disk Selected" --width 420 \
-                --text "Please select exactly one disk, or press Cancel to abort the installation.\n\nDetails: /tmp/preinstall.log (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
+                --text "Please select exactly one disk, or press Cancel to abort the installation.\n\nDetails: $LOG (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
             continue
         fi
         if idx="$(disk_index "$selected")"; then
@@ -649,7 +951,7 @@ choose_disk() {
         fi
         log "Unexpected disk selection string: '$selected'"
         zenity --error --title "Invalid Disk Selection" --width 420 \
-            --text "The selected disk was not in the list of internal disks. Please select again.\n\nDetails: /tmp/preinstall.log (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
+            --text "The selected disk was not in the list of internal disks. Please select again.\n\nDetails: $LOG (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
     done
 }
 
@@ -923,7 +1225,6 @@ collect_identity() {
         fi
     done
 
-    rm -f /tmp/preinstall-form-errors.txt
     EDIT_CANCEL_OK=0
     EDIT_CANCELLED=0
     TARGET_HOSTNAME="$hostname"
@@ -1059,8 +1360,14 @@ main() {
     collect_disks "$boot_disk"
     if [ "${#DISK_DEVS[@]}" -eq 0 ]; then
         zenity --error --title "No Internal Disks Detected" --width 520 \
-            --text "No internal disks were found for installation.\n\nMake sure the disk controller is set to AHCI (not RAID) in the firmware setup, then reboot and try again.\n\nDetails: /tmp/preinstall.log (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
+            --text "No internal disks were found for installation.\n\nMake sure the disk controller is set to AHCI (not RAID) in the firmware setup, then reboot and try again.\n\nDetails: $LOG (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
         abort_install "No internal disks detected"
+    fi
+
+    if ! preflight_mint_data; then
+        zenity --error --title "Install Payload Missing or Unreadable" --width 700 \
+            --text "<b>Required offline payload (MINT_DATA) is missing, unreadable, or incomplete.</b>\n\n$(escape_pango "$PREFLIGHT_ERROR")\n\nNothing has been written to any disk; installation stopped before disk selection or erase.\n\nKeep the MINT_DATA USB stick inserted (or rebuild it with scripts/write-usb.sh), then try again.\n\nDetails: $LOG (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
+        abort_install "MINT_DATA preflight failed: $PREFLIGHT_ERROR"
     fi
 
     choose_disk
@@ -1082,13 +1389,13 @@ main() {
 
     if ! write_second_user_file; then
         zenity --error --title "Failed to Save Restricted Learner" --width 520 \
-            --text "The restricted learner's login could not be saved. Setup stopped before any disk was modified.\n\nDetails: could not write /run/mint-autoinstall/second-user; see /tmp/preinstall.log (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
+            --text "The restricted learner's login could not be saved. Setup stopped before any disk was modified.\n\nDetails: could not write /run/mint-autoinstall/second-user; see $LOG (console: Ctrl+Alt+F2)." >/dev/null 2>&1 || true
         abort_install "Failed to write second user credentials"
     fi
 
     if ! write_debconf_values; then
         zenity --error --title "Failed to Save Install Answers" --width 520 \
-            --text "The installation answers could not be saved, so setup stopped before any disk was modified.\n\nDetails: debconf write/verification failed; see /tmp/preinstall.log for the exact error." >/dev/null 2>&1 || true
+            --text "The installation answers could not be saved, so setup stopped before any disk was modified.\n\nDetails: debconf write/verification failed; see $LOG for the exact error." >/dev/null 2>&1 || true
         abort_install "Failed to write debconf answers"
     fi
 

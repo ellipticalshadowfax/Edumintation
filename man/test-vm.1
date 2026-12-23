@@ -1,4 +1,4 @@
-.TH TEST-VM 1 "2026-12-17" "Edumintation" "Mint Autoinstaller Manual"
+.TH TEST-VM 1 "2026-12-21" "Edumintation" "Mint Autoinstaller Manual"
 .SH NAME
 test\-vm.sh \- QEMU/KVM BIOS/UEFI test harness for the autoinstall ISO and payload
 .SH SYNOPSIS
@@ -80,10 +80,9 @@ Save a PNG screenshot (default:
 defaulting to the active VM).
 Requires ImageMagick
 .B convert
-(or
-.BR import );
+(the script checks for
 .B convert
-is checked before the screendump.
+before the screendump).
 The path must not contain whitespace.
 .TP
 .BI key " <combo> " ...
@@ -231,7 +230,11 @@ Defaults for the corresponding options. Options override these environment
 variables; all are documented in
 .BR \-\-help .
 .SH SAFETY
-The harness uses only files in its work directory. It never writes to host
+The harness runs with
+.B umask 077
+and keeps its work directory mode \fB0700\fR and its QMP/HMP monitor sockets
+mode \fB0700\fR (private to the invoking user). It uses only files in its work
+directory. It never writes to host
 block devices. Destructive actions are limited to the work directory:
 .B \-\-fresh
 recreates target qcow2 disks and the
@@ -282,10 +285,14 @@ Path of the active VM work directory (used by helper actions when
 PID file of the running QEMU process.
 .TP
 .I WORK/qmp.sock, WORK/hmp.sock
-QMP and HMP monitor sockets.
+QMP and HMP monitor sockets, mode 0700.
 .TP
 .I WORK/run.env
-Recorded action, mode, ISO and work directory for helper actions.
+Recorded action, mode, ISO and work directory for helper actions: plain
+percent\-escaped \fIKEY\fR=\fIvalue\fR lines (\fIACTION\fR, \fIMODE\fR,
+\fIISO\fR, \fIWORK\fR) parsed with shell builtins only. It is never
+shell\-sourced or evaluated (values with spaces/special characters are
+percent\-encoded).
 .TP
 .I WORK/OVMF_VARS.fd
 UEFI variable store copy in the
