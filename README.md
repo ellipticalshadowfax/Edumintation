@@ -377,7 +377,9 @@ man -l man/mint-autoinstall.7
 
 ## Other distributions
 
-Not a drop-in for other distros yet. The automation relies on Linux Mint 22.x **Ubiquity** debconf preseeding (`partman/early_command`, `ubiquity/success_command`, `automatic-ubiquity`). Mint 23 and LMDE use `live-installer`, which has no equivalent seed support; Ubuntu 24.04+ uses Subiquity's YAML `autoinstall`; Debian uses a different preseed flow. Porting would mean new early/success hooks and boot entries for that installer — the partitioning flow and `MINT_DATA` payload layout could be reused.
+Not a drop-in for other distros yet. The automation relies on Linux Mint 22.x **Ubiquity** debconf preseeding (`partman/early_command`, `ubiquity/success_command`, `automatic-ubiquity`). Mint 23+ and LMDE use `live-installer`, which has no equivalent seed support; Ubuntu 24.04+ uses Subiquity's YAML `autoinstall`; Debian uses a different preseed flow. Porting would mean new early/success hooks and boot entries for that installer — the partitioning flow and `MINT_DATA` payload layout could be reused.
+
+**Linux Mint 27 evaluation:** [`docs/mint27-evaluation.md`](docs/mint27-evaluation.md) — verified against the Mint 27 ISO: it ships `live-installer` with no unattended mode (upstream YAML answer-file support is unmerged and parked for Mint 28), so the current zero-touch flow does not run there. The report lists the package/source/ISO changes a future conversion needs and recommends staying on Mint 22.3 (supported until 2029) until Mint 28.
 
 ## Safety and trust model
 
