@@ -1,0 +1,338 @@
+.TH EDUMINTATION 1 "2026-12-21" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+edumintation.sh \- interactive TUI/CLI entry point for the Edumintation autoinstaller
+.SH SYNOPSIS
+.B edumintation.sh
+.RI [ command ]
+.SH DESCRIPTION
+.B edumintation.sh
+is the unified, ease\-of\-use entry point for the Linux Mint 22.3 autoinstaller.
+It drives the existing tools in
+.IR scripts/ ,
+shows a status dashboard, and offers guided interactive actions for building
+the remastered ISO, fetching the offline payload, writing a USB stick, syncing
+staged changes, testing in a VM, and cloning an installed machine.
+.PP
+The interactive TUI (including
+.BR \-\-no\-tui )
+must run as root, for example via
+.BR "sudo scripts/edumintation.sh" ;
+a non\-root invocation exits 1 and prints the exact
+.B sudo
+command to re\-run. It runs the invoked scripts directly as root (Write USB and
+Clone need root and Clone reads the root\-owned
+.I /var/lib/edumintation
+artifact). The non\-interactive
+.B status
+and
+.B doctor
+commands work as a normal user or root; doctor does not check
+.IR unzip .
+Long actions are logged under
+.I ${XDG_CACHE_HOME:-$HOME/.cache}/edumintation/logs/
+(when run as root, defaults use root's passwd home, e.g.
+.IR /root/.cache/edumintation/logs/ ,
+even if
+.B sudo
+preserves
+.IR HOME ;
+override with
+.B LOG_DIR
+or
+.BR XDG_CACHE_HOME )
+and finish with a summary and pause. Interactive Clone runs directly on the
+terminal so its chooser/confirmation gets a TTY (its log records only the
+command and exit status).
+The interactive front end uses
+.B whiptail
+when available, else
+.BR dialog ,
+else a plain numbered\-prompt menu. The plain menu can be forced with
+.B \-\-no\-tui
+(TTY optional). The chosen stock ISO and output ISO are saved in
+.IR ~/.config/edumintation.conf
+(as root:
+.IR /root/.config/edumintation.conf ;
+override with
+.B CONFIG_FILE
+or
+.BR EDUMINTATION_CONFIG );
+stock ISO detection order is env
+.BR STOCK_ISO ,
+the config file, then the repo root
+.IR linuxmint\-22\.3\-cinnamon\-64bit\.iso .
+.PP
+For Write USB the TUI passes
+.B \-\-yes
+to
+.B write\-usb.sh
+only when its deterministic stale\-artifact check finds no stale ISO/payload
+warnings; stale artifacts leave write\-usb's own warning/gate active. Fetch
+payload passes
+.B \-\-payload "$PAYLOAD_USED"
+to
+.BR refresh\-payload.sh ,
+so
+.B PAYLOAD
+and
+.B PAYLOAD_DIR
+are honored. Sync changes to stick runs directly as root (no extra
+.BR sudo ).
+.PP
+The script never partitions, erases a device, or starts a VM without an
+explicit interactive selection and confirmation. Write USB requires a safe
+disk picker plus a two\-step confirmation (including typing
+.BR ERASE );
+Clone requires the retained artifact at
+.I /var/lib/edumintation
+(or developer mode with the repo's replicator).
+.SH COMMANDS
+.TP
+.B (none)
+Interactive menu (requires root/sudo) with status dashboard.
+.TP
+.B \-\-no\-tui
+Force plain numbered\-prompt menus even when whiptail/dialog is installed
+(requires root/sudo).
+.TP
+.B status
+Print a plain\-text status dashboard (stock ISO, built ISO, payload index and
+required apps, staging, mounted MINT_DATA, retained artifact/clone
+availability, VM state, tool presence) and exit 0. Non\-interactive; works as a
+normal user or root.
+.TP
+.B doctor
+Print a preflight report with
+.BR [OK] ,
+.B [WARN]
+and
+.B [FAIL]
+lines (preseed files, ISO freshness, payload, staging, tools, free space,
+computed write\-usb minimum, VM/replicator helpers). Does not check
+.IR unzip .
+Non\-interactive and works as a normal user or root. Exits 0 if there are no
+failures, else 1.
+.TP
+.BR \-h ", " \-\-help
+Show help and exit.
+.PP
+An unknown command or extra argument exits 2.
+.SH INTERACTIVE ACTIONS
+.TP
+.B Build remastered ISO
+Guided stock ISO prompt; runs
+.B scripts/build\-iso.sh
+with
+.BR STOCK_ISO ,
+.B PRESEED_DIR
+and
+.BR OUT_ISO ,
+and saves the chosen stock/output paths to
+.IR ~/.config/edumintation.conf .
+.TP
+.B Fetch offline payload
+Guided
+.BR \-\-skip\-apps / \-\-skip\-files / \-\-update\-base
+flags and optional extra packages; runs
+.B refresh\-payload.sh
+with
+.B \-\-payload "$PAYLOAD_USED"
+(so
+.B PAYLOAD
+and
+.B PAYLOAD_DIR
+are honored).
+.TP
+.B Write USB stick
+Safe whole\-USB disk picker and two\-step erase confirmation; runs
+.B scripts/write\-usb.sh \-\-device ... \-\-yes
+directly as root after leaving the TUI, passing
+.B \-\-yes
+only when no stale ISO/payload artifacts need confirmation (stale artifacts
+leave write\-usb's own warning/gate active).
+.TP
+.B Sync changes to stick
+Shows
+.B sync\-to\-stick.sh \-\-dry\-run
+output, confirms, then runs the real sync directly as root (no extra
+.BR sudo ;
+symlinks in staged inputs are dereferenced to regular files/directories with a
+warning (broken links, loops and special file links or entries are refused),
+and real syncs take the USB writer lock).
+.TP
+.B Test in VM (QEMU/KVM)
+Start (BIOS or UEFI, fresh or existing), status, screenshot, stop, and clean
+(confirmed) via
+.BR test\-vm.sh .
+.TP
+.B Clone this machine
+Available only if
+.I /var/lib/edumintation
+is present (tools replicator, or repo developer mode); safe disk picker, then
+interactive package chooser or all\-available delta packages
+.RB ( \-\-all\-packages \-\-yes ).
+.TP
+.B Doctor / preflight
+Same report as the
+.B doctor
+command.
+.TP
+.B Quit
+Exit the menu.
+.SH ENVIRONMENT
+.TP
+.B STOCK_ISO
+Stock Linux Mint ISO path (overrides config and repo default).
+.TP
+.B PRESEED_DIR
+Preseed directory passed to
+.BR build\-iso.sh .
+.TP
+.B OUT_ISO
+Output remastered ISO path.
+.TP
+.B PAYLOAD_DIR
+/
+.B PAYLOAD
+Payload directory for status/actions (default
+.IR payload/ ),
+passed through to
+.B refresh\-payload.sh
+as
+.BR \-\-payload .
+.TP
+.B STAGING
+Staging directory for sync actions (default
+.IR staging/ ).
+.TP
+.B VERDAD_APPIMAGE
+Verdad AppImage path passed through to
+.BR refresh\-payload.sh .
+.TP
+.B TMPDIR
+Temporary directory parent used by invoked build/refresh tools.
+.TP
+.B EDUMINTATION_CONFIG
+Optional override for the config file path
+.RB (default
+.IR ~/.config/edumintation.conf ,
+or
+.IR /root/.config/edumintation.conf
+when run as root; root defaults use root's passwd home even if
+.B HOME
+is preserved).
+.TP
+.B CONFIG_FILE
+Optional override for the config file path (takes precedence).
+.TP
+.B LOG_DIR
+Optional override for the log directory (default
+.IR ${XDG_CACHE_HOME:-$HOME/.cache}/edumintation/logs ,
+using root's passwd home when run as root).
+.TP
+.B EDUMINTATION_USB_LOCK_DIR
+Passed through to
+.B write\-usb.sh
+and
+.BR sync\-to\-stick.sh :
+directory whose inode is
+.BR flock ed
+as the cross\-process USB writer lock (default
+.IR /run/lock ).
+.SH FILES
+.TP
+.I ~/.config/edumintation.conf
+Saved
+.B STOCK_ISO
+and
+.B OUT_ISO
+settings (written by the TUI).
+.TP
+.I ~/.cache/edumintation/logs/
+Logs of long actions, timestamped per action (when run as root, defaults use
+root's passwd home even if
+.B sudo
+preserves
+.IR HOME ,
+e.g.
+.IR /root/.cache/edumintation/logs/ ).
+.TP
+.I scripts/build\-iso.sh
+ISO remaster tool invoked by Build ISO.
+.TP
+.I scripts/refresh\-payload.sh
+Payload tool invoked by Fetch payload.
+.TP
+.I scripts/write\-usb.sh
+Stick writer invoked via
+.B sudo
+by Write USB.
+.TP
+.I scripts/sync\-to\-stick.sh
+In\-place sync tool invoked by Sync changes.
+.TP
+.I scripts/test\-vm.sh
+QEMU/KVM harness invoked by Test in VM.
+.TP
+.I /var/lib/edumintation/tools/replicate\-usb.sh
+Retained replicator used by Clone this machine on installed machines.
+.SH EXIT STATUS
+.TP
+.B 0
+Action/command completed, help shown, or
+.B status
+printed.
+.TP
+.B 1
+.B doctor
+found one or more failures, or the interactive TUI (including
+.BR \-\-no\-tui )
+was invoked without root (prints a
+.B sudo
+hint).
+.TP
+.B 2
+Unknown command or unexpected argument.
+.SH EXAMPLES
+Open the interactive menu as root:
+.PP
+.nf
+sudo scripts/edumintation.sh
+.fi
+.PP
+Run non\-interactive status/doctor reports (normal user or root):
+.PP
+.nf
+scripts/edumintation.sh status
+scripts/edumintation.sh doctor
+.fi
+.PP
+Force plain menus (root required):
+.PP
+.nf
+sudo scripts/edumintation.sh --no-tui
+.fi
+.PP
+Build with an explicit stock ISO:
+.PP
+.nf
+sudo STOCK_ISO=/path/to/linuxmint\-22\.3\-cinnamon\-64bit\.iso scripts/edumintation.sh
+.fi
+.PP
+Show help:
+.PP
+.nf
+scripts/edumintation.sh \-\-help
+.fi
+.SH SEE ALSO
+.BR build\-iso (1),
+.BR refresh\-payload (1),
+.BR write\-usb (1),
+.BR replicate\-usb (1),
+.BR sync\-to\-stick (1),
+.BR test\-vm (1),
+.BR mint\-autoinstall (7),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

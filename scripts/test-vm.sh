@@ -2,7 +2,8 @@
 # QEMU/KVM test harness for the Linux Mint 22.3 remastered ISO.
 #
 # Creates qcow2 target disk(s), a FAT32 MINT_DATA image populated from
-# payload/ (or dummy dirs if payload is not ready), boots the ISO with
+# payload/ plus the ISO file in ISO/ (or dummy dirs if payload is not ready),
+# boots the ISO with
 # -nic none in BIOS or UEFI mode, and provides monitor helpers:
 #   start | stop | status | screenshot [file] | key <combo>... | type <text>
 #   hmp <cmd> | qmp <json> | check-installed <qcow2> | boot-installed | clean
@@ -10,6 +11,9 @@
 # Destructive actions (--fresh and clean) print what will be deleted and prompt
 # before deleting; non-interactive runs require --yes.
 set -euo pipefail
+# Keep the work directory, VM disks/logs and QMP/HMP Unix sockets private to
+# the invoking user (QEMU sockets inherit this umask).
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -17,10 +21,15 @@ SCRATCH="${SCRATCH:-${XDG_CACHE_HOME:-$HOME/.cache}/mint-autoinstall/scratch}"
 
 ACTION=""
 POSITIONAL=()
+ENV_MODE="${MODE:-}"
+ENV_NAME="${NAME:-}"
+ENV_WORK="${WORK:-}"
 MODE="${MODE:-bios}"
 NAME="${NAME:-}"
 NAME_FLAG=0
+MODE_FLAG=0
 WORK="${WORK:-}"
+WORK_FLAG=0
 ISO="${ISO:-$PROJECT_DIR/out/linuxmint-22.3-autoinstall.iso}"
 PAYLOAD="${PAYLOAD:-$PROJECT_DIR/payload}"
 TARGETS="${TARGETS:-1}"
@@ -28,6 +37,7 @@ TARGET_SIZE="${TARGET_SIZE:-40G}"
 MEM="${MEM:-4096}"
 SMP="${SMP:-2}"
 DATA_SIZE="${DATA_SIZE:-512M}"
+TARGET_RESERVE_GIB="${TARGET_RESERVE_GIB:-20}"
 FRESH=0
 HOLD_MS="${HOLD_MS:-100}"
 YES=0
@@ -37,6 +47,42 @@ HMP_SOCK=""
 
 die() { echo "test-vm: ERROR: $*" >&2; exit 1; }
 info() { echo "test-vm: $*"; }
+
+# WORK/run.env is plain KEY=value lines with percent-escaped values.  It is
+# parsed with shell builtins only (never sourced or eval'd).
+runenv_encode() {
+    local s="$1"
+    s="${s//%/%25}"
+    s="${s//$'\n'/%0A}"
+    s="${s//$'\r'/%0D}"
+    printf '%s' "$s"
+}
+
+runenv_decode() {
+    local s="$1"
+    s="${s//%0A/$'\n'}"
+    s="${s//%0D/$'\r'}"
+    s="${s//%25/%}"
+    printf '%s' "$s"
+}
+
+runenv_get() {
+    local file="$1" key="$2" line k v
+    [ -r "$file" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            *=*)
+                k="${line%%=*}"
+                if [ "$k" = "$key" ]; then
+                    v="${line#*=}"
+                    runenv_decode "$v"
+                    return 0
+                fi
+                ;;
+        esac
+    done < "$file"
+    return 1
+}
 
 usage() {
     local work_default="$WORK"
@@ -65,7 +111,13 @@ Actions:
                         blocked if host /boot/vmlinuz is unreadable)
   boot-installed        Boot target1.qcow2 directly (no ISO) for visual checks
 
+  status, stop, screenshot, key, type, hmp and qmp default to the active VM
+  (recorded in $SCRATCH/mint-vm-current, or the only running
+  $SCRATCH/mint-vm-*/qemu.pid) when --mode/--name/--work are not given.
+  start refuses to run if any VM under $SCRATCH is already running.
+
 Options:
+  --scratch DIR         Scratch root for VM work dirs (default: $SCRATCH)
   --mode bios|uefi      Firmware mode (default: $MODE)
   --iso PATH            Remastered ISO (default: $ISO)
   --payload DIR         Payload directory to copy into MINT_DATA (default: $PAYLOAD)
@@ -75,13 +127,29 @@ Options:
   --target-size SIZE    Virtual size per target disk (default: $TARGET_SIZE)
   --mem MB              RAM in MiB (default: $MEM)
   --smp N               vCPUs (default: $SMP)
-  --data-size SIZE      MINT_DATA image size (default: $DATA_SIZE)
+  --data-size SIZE      MINT_DATA image size (default: $DATA_SIZE; auto-enlarged
+                        to fit payload + ISO copy in ISO/ + margin)
   --fresh               Recreate target disks and MINT_DATA image on start
                         (prints what will be deleted; prompts unless --yes)
   --hold-ms N           Key hold time for sendkey (default: $HOLD_MS)
   --yes, -y             Skip confirmation prompts for --fresh and clean
                         (required when stdin is not a TTY)
   -h, --help            Show this help
+
+Environment (options override these):
+  SCRATCH=DIR           Scratch root (default: ${XDG_CACHE_HOME:-$HOME/.cache}/mint-autoinstall/scratch)
+  MODE=bios|uefi        Firmware mode (default: bios)
+  NAME=NAME             Work dir $SCRATCH/mint-vm-<NAME> (used when WORK unset)
+  WORK=DIR              Explicit work directory (overrides NAME/MODE)
+  ISO=PATH              Remastered ISO (default: $PROJECT_DIR/out/linuxmint-22.3-autoinstall.iso)
+  PAYLOAD=DIR           Payload directory (default: $PROJECT_DIR/payload)
+  TARGETS=N             Number of target disks (default: 1)
+  TARGET_SIZE=SIZE      Virtual size per target disk (default: 40G)
+  MEM=MB                RAM in MiB (default: 4096)
+  SMP=N                 vCPUs (default: 2)
+  DATA_SIZE=SIZE        MINT_DATA image size (default: 512M)
+  TARGET_RESERVE_GIB=N  qcow2 growth reserved per new target disk (default: 20)
+  HOLD_MS=MS            Key hold time in ms for sendkey (default: 100)
 
 Examples:
   $(basename "$0") start --mode bios
@@ -126,14 +194,16 @@ need_value() {
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --mode)        need_value "$1" "$#" "${2:-}"; MODE="$2"; shift 2 ;;
-        --mode=*)      MODE="${1#*=}"; shift ;;
+        --scratch)     need_value "$1" "$#" "${2:-}"; SCRATCH="$2"; shift 2 ;;
+        --scratch=*)   SCRATCH="${1#*=}"; shift ;;
+        --mode)        need_value "$1" "$#" "${2:-}"; MODE="$2"; MODE_FLAG=1; shift 2 ;;
+        --mode=*)      MODE="${1#*=}"; MODE_FLAG=1; shift ;;
         --iso)         need_value "$1" "$#" "${2:-}"; ISO="$2"; shift 2 ;;
         --iso=*)       ISO="${1#*=}"; shift ;;
         --payload)     need_value "$1" "$#" "${2:-}"; PAYLOAD="$2"; shift 2 ;;
         --payload=*)   PAYLOAD="${1#*=}"; shift ;;
-        --work)        need_value "$1" "$#" "${2:-}"; WORK="$2"; shift 2 ;;
-        --work=*)      WORK="${1#*=}"; shift ;;
+        --work)        need_value "$1" "$#" "${2:-}"; WORK="$2"; WORK_FLAG=1; shift 2 ;;
+        --work=*)      WORK="${1#*=}"; WORK_FLAG=1; shift ;;
         --name)        need_value "$1" "$#" "${2:-}"; NAME="$2"; NAME_FLAG=1; shift 2 ;;
         --name=*)      NAME="${1#*=}"; NAME_FLAG=1; shift ;;
         --targets)     need_value "$1" "$#" "${2:-}"; TARGETS="$2"; shift 2 ;;
@@ -196,14 +266,140 @@ is_pos_int "$SMP" || die_usage "--smp must be a positive integer (got: $SMP)"
 is_pos_int "$HOLD_MS" || die_usage "--hold-ms must be a positive integer (got: $HOLD_MS)"
 is_pos_size "$TARGET_SIZE" || die_usage "--target-size must be a positive size (got: $TARGET_SIZE)"
 is_pos_size "$DATA_SIZE" || die_usage "--data-size must be a positive size (got: $DATA_SIZE)"
+case "${TARGET_RESERVE_GIB:-}" in
+    ''|*[!0-9]*) die_usage "TARGET_RESERVE_GIB must be a non-negative integer (got: ${TARGET_RESERVE_GIB:-<empty>})" ;;
+esac
 
-if [ -z "$WORK" ]; then
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+require_tools() {
+    for t in "$@"; do
+        command -v "$t" >/dev/null 2>&1 || die "required tool not found: $t"
+    done
+}
+
+pid_is_qemu() {
+    local pid="${1:-}" expected_work="${2:-}"
+    [ -n "$pid" ] || return 1
+    case "$pid" in
+        *[!0-9]*) return 1 ;;
+    esac
+    [ -d "/proc/$pid" ] || return 1
+    # Identify QEMU by its kernel comm name or executable basename.  Do NOT
+    # accept any cmdline that merely contains "qemu-system": that would let a
+    # stale/recycled pidfile stop an unrelated process (editor, grep, ...).
+    local comm="" exe="" base=""
+    comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
+    exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+    base="${exe##*/}"
+    case "$comm" in
+        qemu-system-*|qemu-kvm) ;;
+        *)
+            case "$base" in
+                qemu-system-*|qemu-kvm) ;;
+                *) return 1 ;;
+            esac
+            ;;
+    esac
+    if [ -n "$expected_work" ]; then
+        local wanted="${expected_work%/}" cmdline=""
+        cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+        case "$cmdline" in
+            *"$wanted/"*) ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+vm_pid() {
+    local pidf="$WORK/qemu.pid"
+    if [ -f "$pidf" ]; then
+        local pid
+        pid="$(cat "$pidf" 2>/dev/null || true)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && pid_is_qemu "$pid" "$WORK"; then
+            echo "$pid"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+find_running_vms_under_scratch() {
+    local pidf pid dir
+    [ -d "$SCRATCH" ] || return 0
+    while IFS= read -r pidf; do
+        [ -n "$pidf" ] || continue
+        pid="$(cat "$pidf" 2>/dev/null || true)"
+        dir="$(dirname -- "$pidf")"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && pid_is_qemu "$pid" "$dir"; then
+            printf '%s\t%s\n' "$dir" "$pid"
+        fi
+    done < <(find "$SCRATCH" -maxdepth 3 -type f -name qemu.pid 2>/dev/null | sort)
+}
+
+resolve_work_dir() {
+    local curfile="$SCRATCH/mint-vm-current" current="" pid="" line=""
+    local -a running=()
+
+    if [ "$MODE_FLAG" -eq 1 ] || [ "$NAME_FLAG" -eq 1 ] || [ "$WORK_FLAG" -eq 1 ] \
+        || [ -n "$ENV_MODE" ] || [ -n "$ENV_NAME" ] || [ -n "$ENV_WORK" ]; then
+        if [ -z "$WORK" ]; then
+            if [ -n "$NAME" ]; then
+                WORK="$SCRATCH/mint-vm-$NAME"
+            else
+                WORK="$SCRATCH/mint-vm-$MODE"
+            fi
+        fi
+        return 0
+    fi
+
+    case "$ACTION" in
+        status|stop|screenshot|shot|key|sendkey|type|hmp|qmp|clean)
+            local marker_dir=""
+            if [ -f "$curfile" ]; then
+                IFS= read -r marker_dir < "$curfile" || true
+                if [ -n "$marker_dir" ] && [ -f "$marker_dir/qemu.pid" ]; then
+                    pid="$(cat "$marker_dir/qemu.pid" 2>/dev/null || true)"
+                    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && pid_is_qemu "$pid" "$marker_dir"; then
+                        WORK="$marker_dir"
+                        return 0
+                    fi
+                fi
+            fi
+            while IFS= read -r line; do
+                [ -n "$line" ] || continue
+                running+=("$line")
+            done < <(find_running_vms_under_scratch)
+            if [ "${#running[@]}" -eq 1 ]; then
+                WORK="${running[0]%%$'\t'*}"
+                return 0
+            elif [ "${#running[@]}" -gt 1 ]; then
+                local listing="" l
+                for l in "${running[@]}"; do
+                    listing="$listing  ${l%%$'\t'*} (pid ${l#*$'\t'})"$'\n'
+                done
+                die "multiple VMs are running under $SCRATCH; pass --work DIR (or --name/--mode) to choose one:"$'\n'"$listing"
+            fi
+            # No VM is running.  If an active/last-VM marker exists, keep it
+            # authoritative so clean/stop act on that work dir instead of
+            # falling back to mint-vm-$MODE (which may be a different VM).
+            if [ -n "$marker_dir" ]; then
+                WORK="$marker_dir"
+                return 0
+            fi
+            ;;
+    esac
     if [ -n "$NAME" ]; then
         WORK="$SCRATCH/mint-vm-$NAME"
     else
         WORK="$SCRATCH/mint-vm-$MODE"
     fi
-fi
+}
+
+resolve_work_dir
 QMP_SOCK="$WORK/qmp.sock"
 HMP_SOCK="$WORK/hmp.sock"
 
@@ -222,46 +418,13 @@ if [ "$ACTION" != "help" ]; then
     validate_sock_path "$HMP_SOCK"
 fi
 
-# ---------------------------------------------------------------------------
-# Small helpers
-# ---------------------------------------------------------------------------
-require_tools() {
-    for t in "$@"; do
-        command -v "$t" >/dev/null 2>&1 || die "required tool not found: $t"
-    done
-}
-
-pid_is_qemu() {
-    local pid="${1:-}"
-    [ -n "$pid" ] || return 1
-    case "$pid" in
-        *[!0-9]*) return 1 ;;
-    esac
-    [ -d "/proc/$pid" ] || return 1
-    local comm=""
-    comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
-    case "$comm" in
-        qemu-system-*|qemu-kvm) return 0 ;;
-    esac
-    local cmdline=""
-    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
-    case "$cmdline" in
-        *qemu-system*) return 0 ;;
-    esac
-    return 1
-}
-
-vm_pid() {
-    local pidf="$WORK/qemu.pid"
-    if [ -f "$pidf" ]; then
-        local pid
-        pid="$(cat "$pidf" 2>/dev/null || true)"
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && pid_is_qemu "$pid"; then
-            echo "$pid"
-            return 0
-        fi
+clear_active_marker() {
+    local curfile="$SCRATCH/mint-vm-current" cur=""
+    [ -f "$curfile" ] || return 0
+    IFS= read -r cur < "$curfile" || true
+    if [ "$cur" = "$WORK" ]; then
+        rm -f "$curfile"
     fi
-    return 1
 }
 
 STARTED_PID=""
@@ -274,20 +437,20 @@ cleanup_started_vm() {
     fi
     if [ "${#pidlist[@]}" -gt 0 ]; then
         for p in "${pidlist[@]}"; do
-            if pid_is_qemu "$p"; then
+            if pid_is_qemu "$p" "$WORK"; then
                 kill "$p" 2>/dev/null || true
             fi
         done
         for _ in $(seq 1 20); do
             alive=0
             for p in "${pidlist[@]}"; do
-                if pid_is_qemu "$p"; then alive=1; fi
+                if pid_is_qemu "$p" "$WORK"; then alive=1; fi
             done
             [ "$alive" -eq 0 ] && break
             sleep 0.1
         done
         for p in "${pidlist[@]}"; do
-            if pid_is_qemu "$p"; then
+            if pid_is_qemu "$p" "$WORK"; then
                 kill -9 "$p" 2>/dev/null || true
             fi
         done
@@ -386,29 +549,49 @@ parse_size_kb() {
     esac
 }
 
-build_data_image() {
-    local img="$WORK/mint_data.img"
+# Compute the final MINT_DATA image size (same auto-enlargement rule used by
+# build_data_image) and store DATA_IMAGE_KB / DATA_IMAGE_SIZE.
+data_image_plan() {
     local size="$DATA_SIZE"
-    local payload_size_kb=0
-    local size_kb
-
-    require_tools mkfs.vfat mcopy mmd mdir
+    local payload_size_kb=0 iso_size_kb=0 iso_present=0 size_kb needed_kb new_mb
 
     size_kb="$(parse_size_kb "$size")" || die "invalid --data-size: $size (use e.g. 512M, 512MiB, 3G, 3GB)"
-
     if [ -d "$PAYLOAD" ]; then
-        payload_size_kb="$(du -sk "$PAYLOAD" | awk '{print $1}')"
-        local needed_kb=$(( payload_size_kb * 3 / 2 + 128 * 1024 ))
+        payload_size_kb="$(du -sk "$PAYLOAD" | awk '{print $1}')" \
+            || die "du failed sizing payload directory: $PAYLOAD"
+    fi
+    if [ -f "$ISO" ]; then
+        iso_present=1
+        iso_size_kb="$(du -sk "$ISO" | awk '{print $1}')" \
+            || die "du failed sizing ISO: $ISO"
+    fi
+    if [ "$payload_size_kb" -gt 0 ] || [ "$iso_present" -eq 1 ]; then
+        needed_kb=$(( (payload_size_kb + iso_size_kb) * 3 / 2 + 128 * 1024 ))
         if [ "$needed_kb" -gt "$size_kb" ]; then
-            local new_mb=$(( (needed_kb + 1023) / 1024 ))
+            new_mb=$(( (needed_kb + 1023) / 1024 ))
             size="${new_mb}M"
-            info "Payload is ${payload_size_kb} KiB; enlarging MINT_DATA to $size"
+            size_kb=$(( new_mb * 1024 ))
+            info "Payload (${payload_size_kb} KiB) + ISO (${iso_size_kb} KiB); enlarging MINT_DATA to $size"
         fi
     fi
+    DATA_IMAGE_KB="$size_kb"
+    DATA_IMAGE_SIZE="$size"
+}
+
+build_data_image() {
+    local img="$WORK/mint_data.img"
+    local iso_present=0
+    if [ -z "${DATA_IMAGE_KB:-}" ] || [ -z "${DATA_IMAGE_SIZE:-}" ]; then
+        data_image_plan
+    fi
+    local size="$DATA_IMAGE_SIZE"
+    if [ -f "$ISO" ]; then iso_present=1; fi
 
     rm -f "$img"
-    truncate -s "$size" "$img"
-    mkfs.vfat -F32 -n MINT_DATA "$img" >/dev/null
+    truncate -s "$size" "$img" \
+        || die "truncate failed creating MINT_DATA image $img (size $size; check free space in $WORK)"
+    mkfs.vfat -F32 -n MINT_DATA "$img" >/dev/null \
+        || die "mkfs.vfat failed creating FAT32 MINT_DATA image $img ($size)"
 
     local src="$PAYLOAD"
     local dummy="$WORK/dummy-payload"
@@ -428,14 +611,40 @@ build_data_image() {
     shopt -s dotglob nullglob
     local entry
     for entry in "$src"/*; do
-        mcopy -i "$img" -s "$entry" ::/
+        mcopy -i "$img" -s "$entry" ::/ \
+            || die "mcopy failed copying $entry into MINT_DATA image $img (check image size: --data-size $DATA_SIZE)"
     done
     shopt -u dotglob nullglob
 
     # Ensure the expected top-level directories exist.
     local d
-    for d in debs apps files; do
+    for d in debs apps files shared ISO tools; do
         mmd -i "$img" "::/$d" 2>/dev/null || true
+    done
+
+    # Copy the ISO file into MINT_DATA/ISO/ so provisioning exercises the
+    # retention path; skip gracefully only if the ISO file is absent.
+    if [ "$iso_present" -eq 1 ]; then
+        local iso_base
+        iso_base="$(basename -- "$ISO")"
+        mmd -i "$img" "::/ISO" 2>/dev/null || true
+        info "Copying ISO $ISO into MINT_DATA ::/ISO/$iso_base"
+        mcopy -i "$img" "$ISO" "::/ISO/$iso_base" \
+            || die "mcopy failed copying ISO $ISO into MINT_DATA image $img (check image size: --data-size $DATA_SIZE)"
+    else
+        info "ISO not found: $ISO; skipping ISO/ copy into MINT_DATA"
+    fi
+
+    # Populate MINT_DATA/tools/ the way write-usb.sh does, so the QEMU install
+    # exercises the replicator retention/carry path end to end.
+    local tool
+    for tool in write-usb.sh replicate-usb.sh; do
+        if [ -f "$SCRIPT_DIR/$tool" ]; then
+            mcopy -i "$img" "$SCRIPT_DIR/$tool" "::/tools/$tool" \
+                || die "mcopy failed copying $SCRIPT_DIR/$tool into MINT_DATA image $img ::/tools/$tool"
+        else
+            info "WARNING: $SCRIPT_DIR/$tool not found; MINT_DATA/tools/ will lack $tool"
+        fi
     done
     sync
     info "MINT_DATA image ready: $img ($size)"
@@ -468,20 +677,115 @@ find_ovmf() {
     return 1
 }
 
+# Return the nearest existing ancestor of a path (for df on a not-yet-created WORK).
+nearest_existing_dir() {
+    local d="${1:-}"
+    if [ -z "$d" ]; then printf '/\n'; return 0; fi
+    d="$(realpath -m -- "$d" 2>/dev/null || printf '%s' "$d")"
+    while [ ! -d "$d" ]; do
+        local parent
+        parent="$(dirname -- "$d")"
+        if [ "$parent" = "$d" ]; then break; fi
+        d="$parent"
+    done
+    printf '%s\n' "${d:-/}"
+}
+
+# Refuse before creating any VM asset when the host filesystem lacks room for
+# the auto-sized MINT_DATA image plus expected qcow2 growth per target disk.
+check_disk_space_preflight() {
+    local work_real base free_kb required_kb=0 reclaim_kb=0 data_kb=0
+    local target_kb reserve_kb candidates=0 i disk f kb avail_kb
+    local need_note req_g avail_g
+
+    work_real="$(realpath -m -- "$WORK" 2>/dev/null || printf '%s' "$WORK")"
+    base="$(nearest_existing_dir "$work_real")"
+    free_kb="$(df -Pk "$base" 2>/dev/null | awk 'NR==2 {print $4}')"
+    case "${free_kb:-}" in
+        ''|*[!0-9]*) die "could not determine free disk space for $base (df -Pk failed)" ;;
+    esac
+
+    if [ "$BOOT_INSTALLED" -eq 0 ]; then
+        data_image_plan
+        data_kb="$DATA_IMAGE_KB"
+        required_kb=$(( required_kb + data_kb ))
+        # build_data_image always rm -f's and recreates mint_data.img, so its
+        # current allocated blocks are reclaimable on a non-fresh re-run too.
+        if [ -f "$WORK/mint_data.img" ]; then
+            kb="$(du -sk -- "$WORK/mint_data.img" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+            case "${kb:-}" in ''|*[!0-9]*) kb=0 ;; esac
+            reclaim_kb=$(( reclaim_kb + kb ))
+        fi
+    fi
+
+    target_kb="$(parse_size_kb "$TARGET_SIZE")" || die "invalid --target-size: $TARGET_SIZE"
+    reserve_kb=$(( TARGET_RESERVE_GIB * 1024 * 1024 ))
+    if [ "$reserve_kb" -gt "$target_kb" ]; then reserve_kb="$target_kb"; fi
+    for i in $(seq 1 "$TARGETS"); do
+        disk="$WORK/target${i}.qcow2"
+        if [ ! -f "$disk" ] || [ "$FRESH" -eq 1 ]; then
+            candidates=$((candidates + 1))
+            required_kb=$(( required_kb + reserve_kb ))
+        fi
+    done
+    if [ "$FRESH" -eq 1 ]; then
+        for f in "$WORK"/target*.qcow2 "$WORK/OVMF_VARS.fd"; do
+            [ -f "$f" ] || continue
+            kb="$(du -sk -- "$f" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+            case "${kb:-}" in ''|*[!0-9]*) kb=0 ;; esac
+            reclaim_kb=$(( reclaim_kb + kb ))
+        done
+    fi
+    if [ "$BOOT_INSTALLED" -eq 1 ] && [ "$candidates" -eq 0 ]; then
+        info "disk-space preflight OK: booting existing target1.qcow2 (no new VM assets)"
+        return 0
+    fi
+    required_kb=$(( required_kb + 131072 ))  # 128 MiB metadata/firmware margin
+    avail_kb=$(( free_kb + reclaim_kb ))
+    need_note="data image $((data_kb / 1024)) MiB + ${candidates} target(s) x $((reserve_kb / 1024)) MiB reserve + 128 MiB margin"
+    if [ "$required_kb" -gt "$avail_kb" ]; then
+        req_g="$(awk -v k="$required_kb" 'BEGIN { printf "%.1f", k / 1048576 }')"
+        avail_g="$(awk -v k="$avail_kb" 'BEGIN { printf "%.1f", k / 1048576 }')"
+        die "not enough free disk space on $base for VM assets: need ${required_kb} KiB (${req_g} GiB: ${need_note}), only ${avail_kb} KiB available (${avail_g} GiB: ${free_kb} KiB free + ${reclaim_kb} KiB reclaimable). Free space, reduce --targets/--target-size, or set TARGET_RESERVE_GIB."
+    fi
+    info "disk-space preflight OK: need ${required_kb} KiB on $base, ${avail_kb} KiB available (${free_kb} free + ${reclaim_kb} reclaimable; ${need_note})"
+}
+
 # ---------------------------------------------------------------------------
 # Actions
 # ---------------------------------------------------------------------------
-action_start() {
+preflight_start() {
     require_tools qemu-system-x86_64 qemu-img python3
     if [ "$BOOT_INSTALLED" -eq 0 ]; then
         [ -f "$ISO" ] || die "ISO not found: $ISO (run scripts/build-iso.sh first)"
+        require_tools mkfs.vfat mcopy mmd mdir
     fi
     [ "$TARGETS" -ge 1 ] 2>/dev/null || die "--targets must be a positive integer"
+    if [ "$MODE" = "uefi" ]; then
+        find_ovmf || die "OVMF firmware not found on host (checked /usr/share/OVMF and /usr/share/ovmf); UEFI mode unavailable"
+        [ -r "$OVMF_CODE" ] || die "OVMF firmware not readable: $OVMF_CODE"
+        if [ -n "$OVMF_VARS" ]; then
+            [ -r "$OVMF_VARS" ] || die "OVMF vars template not readable: $OVMF_VARS"
+        fi
+    fi
+    check_disk_space_preflight
+}
 
+action_start() {
     local existing_pid
     if existing_pid="$(vm_pid)"; then
         die "a VM is already running in $WORK (pid $existing_pid); run 'stop' or 'clean' first"
     fi
+    local running line listing=""
+    while IFS= read -r running; do
+        [ -n "$running" ] || continue
+        listing="$listing  ${running%%$'\t'*} (pid ${running#*$'\t'})"$'\n'
+    done < <(find_running_vms_under_scratch)
+    if [ -n "$listing" ]; then
+        die "a VM is already running under $SCRATCH; stop it before starting another:"$'\n'"$listing"
+    fi
+
+    preflight_start
 
     if [ "$FRESH" -eq 1 ]; then
         local fresh_files=() f
@@ -502,6 +806,7 @@ action_start() {
         fi
     fi
     mkdir -p "$WORK"
+    chmod 700 "$WORK" || die "failed to set private permissions on work directory: $WORK"
 
     # For boot-installed, validate the existing disk before creating anything.
     if [ "$BOOT_INSTALLED" -eq 1 ]; then
@@ -514,7 +819,8 @@ action_start() {
         local disk="$WORK/target${i}.qcow2"
         if [ ! -f "$disk" ]; then
             info "Creating target disk $disk ($TARGET_SIZE)"
-            qemu-img create -f qcow2 "$disk" "$TARGET_SIZE" >/dev/null
+            qemu-img create -f qcow2 "$disk" "$TARGET_SIZE" >/dev/null \
+                || die "qemu-img create failed for $disk (size $TARGET_SIZE; check free space in $WORK)"
         fi
     done
 
@@ -562,10 +868,10 @@ action_start() {
     done
 
     if [ "$MODE" = "uefi" ]; then
-        find_ovmf || die "OVMF firmware not found on host (checked /usr/share/OVMF and /usr/share/ovmf); UEFI mode unavailable"
         if [ -n "$OVMF_VARS" ]; then
             if [ ! -f "$WORK/OVMF_VARS.fd" ] || [ "$FRESH" -eq 1 ]; then
-                cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
+                cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd" \
+                    || die "failed to copy OVMF_VARS $OVMF_VARS to $WORK/OVMF_VARS.fd"
                 chmod u+w "$WORK/OVMF_VARS.fd"
             fi
             qemu_args+=(
@@ -581,7 +887,12 @@ action_start() {
 
     printf '%q ' qemu-system-x86_64 "${qemu_args[@]}" > "$WORK/qemu.cmd"
     printf '\n' >> "$WORK/qemu.cmd"
-    printf 'ACTION=%q\nMODE=%q\nISO=%q\nWORK=%q\n' start "$MODE" "$ISO" "$WORK" > "$WORK/run.env"
+    {
+        printf 'ACTION=%s\n' "$(runenv_encode start)"
+        printf 'MODE=%s\n' "$(runenv_encode "$MODE")"
+        printf 'ISO=%s\n' "$(runenv_encode "$ISO")"
+        printf 'WORK=%s\n' "$(runenv_encode "$WORK")"
+    } > "$WORK/run.env"
 
     info "Starting QEMU ($MODE, accel=$accel, RAM=${MEM}M, cpus=$SMP)"
     rm -f "$WORK/qemu.pid" "$QMP_SOCK" "$HMP_SOCK"
@@ -599,7 +910,7 @@ action_start() {
     for _ in $(seq 1 50); do
         if [ -s "$WORK/qemu.pid" ]; then
             pid="$(cat "$WORK/qemu.pid" 2>/dev/null || true)"
-            if [ -n "$pid" ] && pid_is_qemu "$pid"; then
+            if [ -n "$pid" ] && pid_is_qemu "$pid" "$WORK"; then
                 if [ -S "$QMP_SOCK" ] && [ -S "$HMP_SOCK" ]; then
                     ready=1
                     break
@@ -618,9 +929,20 @@ action_start() {
         cat "$WORK/qemu.log" >&2 || true
         die "QEMU failed to become ready (pidfile/monitor sockets did not appear)"
     fi
+    if ! chmod 700 "$QMP_SOCK" "$HMP_SOCK" 2>/dev/null; then
+        cleanup_started_vm
+        STARTED_PID=""
+        trap - INT TERM
+        die "could not restrict QMP/HMP monitor socket permissions to 0700"
+    fi
     STARTED_PID=""
     trap - INT TERM
 
+    if mkdir -p "$SCRATCH" 2>/dev/null && printf '%s\n' "$WORK" > "$SCRATCH/mint-vm-current" 2>/dev/null; then
+        info "active VM recorded: $SCRATCH/mint-vm-current"
+    else
+        info "WARNING: could not record active VM at $SCRATCH/mint-vm-current"
+    fi
     info "VM started: pid $pid"
     info "  work dir: $WORK"
     info "  QMP:      $QMP_SOCK"
@@ -642,6 +964,7 @@ action_stop() {
     if ! pid="$(vm_pid)"; then
         info "no VM running in $WORK"
         rm -f "$WORK/qemu.pid"
+        clear_active_marker
         return 0
     fi
     info "Stopping VM pid $pid"
@@ -649,17 +972,18 @@ action_stop() {
         hmp_send "quit" >/dev/null 2>&1 || true
     fi
     for _ in $(seq 1 20); do
-        pid_is_qemu "$pid" || break
+        pid_is_qemu "$pid" "$WORK" || break
         sleep 0.25
     done
-    if pid_is_qemu "$pid"; then
+    if pid_is_qemu "$pid" "$WORK"; then
         kill "$pid" 2>/dev/null || true
         sleep 0.5
     fi
-    if pid_is_qemu "$pid"; then
+    if pid_is_qemu "$pid" "$WORK"; then
         kill -9 "$pid" 2>/dev/null || true
     fi
     rm -f "$WORK/qemu.pid"
+    clear_active_marker
     info "VM stopped"
 }
 
@@ -667,8 +991,9 @@ action_status() {
     local pid iso="${ISO:-unknown}"
     if [ -f "$WORK/run.env" ]; then
         local saved_iso=""
-        saved_iso="$(. "$WORK/run.env" >/dev/null 2>&1 && printf '%s' "${ISO:-}")" || saved_iso=""
-        [ -n "$saved_iso" ] && iso="$saved_iso"
+        if saved_iso="$(runenv_get "$WORK/run.env" ISO)"; then
+            if [ -n "$saved_iso" ]; then iso="$saved_iso"; fi
+        fi
     fi
     if pid="$(vm_pid)"; then
         echo "running pid=$pid work=$WORK iso=$iso"
@@ -709,6 +1034,10 @@ action_screenshot() {
             ;;
     esac
     ppm="$out_dir/$ppm_base"
+    if [ "$want_ppm" -eq 0 ]; then
+        command -v convert >/dev/null 2>&1 \
+            || die "cannot produce PNG screenshot: ImageMagick 'convert' not found (install imagemagick or pass a .ppm output path)"
+    fi
     rm -f "$ppm"
     hmp_send "screendump $ppm" >/dev/null || true
     for _ in $(seq 1 30); do
@@ -720,11 +1049,10 @@ action_screenshot() {
         if [ "$ppm" != "$out" ]; then
             mv "$ppm" "$out"
         fi
-    elif command -v convert >/dev/null 2>&1; then
-        convert "$ppm" "$out"
-        rm -f "$ppm"
     else
-        die "cannot convert $ppm to PNG: ImageMagick 'convert' not found (PPM left at $ppm)"
+        convert "$ppm" "$out" \
+            || die "ImageMagick 'convert' failed converting $ppm to $out (PPM left at $ppm)"
+        rm -f "$ppm"
     fi
     echo "$out"
 }
@@ -813,6 +1141,7 @@ action_clean() {
     fi
     if [ ! -d "$WORK" ]; then
         info "Nothing to clean ($WORK does not exist)"
+        clear_active_marker
         return 0
     fi
     info "clean will delete: $WORK"
@@ -823,7 +1152,8 @@ action_clean() {
     done < <(find "$WORK" -mindepth 1 -maxdepth 1 2>/dev/null | sort)
     confirm "Delete $WORK and stop its VM?" || die "aborted"
     action_stop >/dev/null 2>&1 || true
-    rm -rf "$WORK"
+    rm -rf "$WORK" || die "failed to remove work directory: $WORK"
+    clear_active_marker
     info "Removed $WORK"
 }
 

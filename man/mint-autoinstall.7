@@ -1,0 +1,548 @@
+.TH MINT-AUTOINSTALL 7 "2026-12-21" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+mint\-autoinstall \- unattended Linux Mint 22.3 install flow, logs, and offline recovery
+.SH DESCRIPTION
+The Edumintation installer is a remastered Linux Mint 22.3 Cinnamon ISO that
+installs unattended on UEFI or BIOS machines, completely offline, and
+provisions a restricted learner account plus an admin account at the end of the
+install. This page is the operational overview: the order of the install
+hooks, where the logs live, how to recover from a failed provisioning pass in
+the live session, and what the
+.B MINT_DATA
+partition must contain.
+.PP
+The repository keeps the build and helper scripts in
+.IR scripts/ ,
+the preseed scripts and Ubiquity seed in
+.IR preseed/ ,
+and the manual pages in
+.IR man/ .
+See
+.I README.md
+for the user overview and
+.I docs/SETUP.md
+for the full build, payload, staging and VM\-test workflow.
+.SH INSTALL FLOW
+The install runs as three stages, driven by the Ubiquity seed
+.IR preseed/mint.seed :
+.IP "1." 4
+.B Pre\-install dialog
+.RB ( /cdrom/preseed/preinstall.sh ,
+run from the seed's
+.B partman/early_command
+in the live session).
+Before any disk selection or erase it runs a read\-only
+.B MINT_DATA
+payload preflight: locates the FAT32 partition labelled
+.B MINT_DATA
+(via
+.IR /dev/disk/by\-label ,
+then
+.B blkid
+/
+.BR lsblk ),
+mounts it read\-only, checks
+.I debs/Packages\.gz
+is non\-empty and passes
+.BR "gzip \-t" ,
+required app payloads
+.RI ( apps/verdad ,
+.IR apps/freecad ,
+.I apps/prusaslicer
+with non\-empty AppImages and
+.I apps/calibre
+with a non\-empty tarball), and
+.IR ISO/*\.iso ;
+on failure it shows a zenity error and aborts before any disk or partition is
+touched. It lists internal disks (excluding the live boot device and
+USB/removable media) with device, size, bus, model, serial/WWN and
+empty\-vs\-dirty state; hard\-refuses unknown size and disks smaller than
+8 GiB (the base installed filesystem from
+.I /casper/filesystem\.size
+is 8,354,459,648 bytes, about 7.78 GiB); for 8\-16 GiB it warns clearly that
+the base OS may proceed but offline payload/provisioning/cloning need more
+(~16 GB+ recommended) and requires explicit confirmation. It warns
+non\-blocking if an Ethernet/Wi\-Fi device has no kernel driver and collects
+machine details in two zenity forms (admin account first, then the restricted
+learner account). Debconf reads use the inherited confmodule channel or
+.B debconf\-communicate
+safely (never a shell
+.B /bin/debconf\-get
+echo); logs/temp files are private
+.B mktemp
+files (a 0700 directory with a 0600 log file), and error dialogs show the
+actual log path. Validation preserves non\-secret
+fields and clears only failed «redacted:secret-source» fields; a final review screen shows the target
+disk model/size/serial, hostname, full name and both usernames with
+.B Start install
+/
+.BR "Go back" .
+A zenity cancel is distinguished from a zenity failure (failures are retried
+and abort safely before any disk is touched). It writes the answers via
+debconf, including
+.BR partman\-auto/disk
+and
+.BR grub\-installer/bootdev ,
+and writes the restricted learner's credentials to
+.IR /run/mint-autoinstall/second\-user
+(mode 0600, root\-only tmpfs). Cancel stops Ubiquity/partman without
+partitioning. Failures before writing answers stop the install before any disk
+is modified.
+.IP "2." 4
+.B Ubiquity automatic install
+to
+.I /target
+using the seed's atomic single\-partition recipe and the preseeded answers.
+No further interaction occurs unless a hook fails.
+.IP "3." 4
+.B Offline provisioning
+.RB ( /cdrom/preseed/provision.sh ,
+run from the seed's
+.B ubiquity/success_command
+after the OS has been copied to
+.IR /target ).
+It runs in the live environment as root and works only from the
+.B MINT_DATA
+partition on the stick: local APT repository and packages (including any
+build\-time base upgrades listed in
+.IR base\-updates\.tsv ;
+the main install uses
+.B \-\-no\-remove
+and aborts if removals are proposed),
+apps, files, shared folder, restricted learner (GECOS/display name
+.BR "Restricted Learner" ),
+permissions, quota, Timekpr\-nExT, first\-boot guides/reports, and
+verification. The restricted\-learner marker
+.I /etc/mint\-restricted\-user
+is written before
+.B useradd
+and reconciled on retry (foreign existing accounts are still refused); quota
+setup is idempotent (already\-enabled quotas are skipped and an
+.B EBUSY
+from
+.B quotaon
+is tolerated once quotas are on); usage parsing uses
+.B quota \-w \-v \-\-hide\-device \-\-show\-mountpoint
+with
+.B repquota \-u \-v
+fallback so zero\-usage users work; the admin/restricted UID and GID are
+resolved dynamically rather than assuming 1000/1001. INT/TERM/EXIT traps
+restore network APT sources, unmount binds/\fIMINT_DATA\fR and clean temporary
+state. A zenity progress dialog shows phases with a
+.B "Keep the USB stick inserted"
+notice (phase changes are also logged if zenity/display is unavailable). If
+provisioning exits unexpectedly before its normal failure UI, an
+early\-failure notice dialog is shown. It retains the deployed ISO, payload,
+tools (including
+.I edumintation\.sh
+when present) and package baseline at
+.I /var/lib/edumintation/
+(root\-owned, mode \fBgo\-rwx\fR) for later cloning with
+.BR replicate\-usb (1).
+It is idempotent and re\-runnable against an existing
+.IR /target .
+.PP
+The seed forces
+.B ubiquity/reboot
+false (\fBubiquity ubiquity/reboot boolean false\fR) and provisioning refuses
+to return to an automatic Ubiquity reboot. Ubiquity ignores the exit status of
+.B success_command ,
+so the seed wraps
+.B provision.sh
+in a shell command that, on any non\-zero exit, writes
+.I /run/mint-autoinstall/provision\-failed
+(mode 0600), logs the failure to
+.I /dev/console
+and syslog, shows a zenity error when a display is available, and sleeps in a
+loop so Ubiquity cannot present the success screen or reboot. On success
+provisioning shows a completion dialog telling the operator to
+.B "Remove the USB stick, then reboot"
+(Reboot now / Stay live) and reboots explicitly only after confirmation. On
+failure it shows a single
+.B Provisioning Failed
+dialog with
+.BR Retry ,
+.B Show log
+and
+.B Stop
+choices and plain\-language guidance (whiptail/console fallbacks), leaving the
+live session up; failure and stop paths never reboot.
+.PP
+First\-boot files created and verified by provisioning (admin account unless
+noted):
+.I ~/README\-first\-boot\.txt ,
+.I ~/Desktop/First Steps\.desktop
+(launcher running
+.IR /usr/local/bin/mint\-first\-steps ),
+.IR ~/edumintation\-setup\-report\.txt ,
+.I ~/first\-boot\-warnings\.txt
+(1000:1000, 0644),
+the restricted learner's
+.IR ~/README\-welcome\.txt ,
+and a comment\-only LightDM greeter hint at
+.IR /etc/lightdm/lightdm\.conf\.d/90\-edumintation\-greeter\-hint\.conf .
+.PP
+After provisioning succeeds and the machine reboots, the provisioning log is
+at
+.I /var/log/mint\-autoinstall\.log
+on the installed system (it was written to
+.I /target/var/log/mint\-autoinstall\.log
+while the target was mounted in the live session).
+.SH LOGS
+.TP
+.I ${TMPDIR:\-/tmp}/mint\-preinstall\.XXXXXX/preinstall\.log\.XXXXXX
+Private
+.B mktemp
+log of
+.BR preinstall.sh
+in the live session: a 0700 temporary directory containing a 0600 log file.
+There is no fixed\-path preinstall log or form\-error file; error dialogs
+report the actual log path. It is not copied to the installed system.
+.TP
+.I /target/var/log/mint\-autoinstall\.log
+Log of
+.BR provision.sh
+while
+.I /target
+is mounted and writable. This is the file that becomes
+.I /var/log/mint\-autoinstall\.log
+on the installed system after reboot.
+.TP
+.I /tmp/mint\-autoinstall\-fallback\.log
+The initial and fallback log path for
+.BR provision.sh .
+Used when
+.I /target/var/log
+is not writable or
+.I /target
+is not mounted. The failure dialog reports the active log path and this
+fallback path.
+.TP
+.I /run/mint\-autoinstall/provision\-failed
+Failure marker (mode 0600) written by the seed's
+.B ubiquity/success_command
+wrapper when
+.B provision.sh
+exits non\-zero; the wrapper also logs to the console/syslog and blocks instead
+of returning to Ubiquity's success screen.
+.PP
+Provisioning lines are prefixed with a timestamp and
+.BR "[provision]" ;
+the log records each command run, errors, warnings, package installation
+output and the final verification
+.B PASS:
+lines. The full logs are plain text and can be read with
+.BR less ,
+.BR tail ,
+or
+.BR grep .
+.SH RECOVERING FROM A FAILED PROVISIONING OFFLINE
+When provisioning fails, a
+.B Provisioning Failed
+zenity dialog shows the problem and plain\-language guidance, followed by a
+single choice of
+.BR Retry ,
+.B Show log
+or
+.B Stop
+(whiptail menu or plain console fallback if zenity is unavailable). To recover
+without network access:
+.IP "1." 4
+Leave the dialog open and switch to a console with
+.BR Ctrl+Alt+F2 .
+.IP "2." 4
+Inspect the logs:
+.I /target/var/log/mint\-autoinstall\.log
+(or
+.I /tmp/mint\-autoinstall\-fallback\.log
+if that path is missing) for the
+.B ERROR
+line, and the private preinstall log path printed by its dialogs
+.RB ( ${TMPDIR:\-/tmp}/mint\-preinstall\.XXXXXX/preinstall\.log\.XXXXXX )
+if the failure involves disk or account answers. Check that the stick's
+.B MINT_DATA
+partition is present with
+.BR lsblk ,
+and that
+.I /target
+is mounted.
+.IP "3." 4
+Fix the cause. Typical causes are a missing or mislabelled
+.B MINT_DATA
+partition, a missing \fIdebs/Packages.gz\fR, or a missing required app payload.
+The
+.I mounts
+and files under
+.I /target
+can be inspected directly from the console.
+.IP "4." 4
+Re\-run provisioning from the console:
+.PP
+.RS
+.nf
+/cdrom/preseed/provision.sh
+.fi
+.RE
+.PP
+or switch back to the dialog and choose
+.BR Retry .
+Provisioning is idempotent and re\-runs against the existing
+.IR /target ;
+it re\-copies the payload (retries preserve an existing
+.I ~/.sword
+symlink), re\-applies accounts, permissions, quota and
+launchers, and re\-verifies the result. It needs no network.
+.IP "5." 4
+If you choose
+.BR Stop ,
+the system stays in the live session and will not reboot. The installer also
+forces
+.B ubiquity/reboot
+false as a safety net so that returning to Ubiquity cannot reboot a partially
+provisioned machine. You can still inspect the logs and re\-run
+.I /cdrom/preseed/provision.sh
+from a console later.
+.PP
+Once provisioning succeeds, a completion dialog tells you to remove the USB
+stick and confirm; only then does provisioning reboot explicitly.
+.SH MINT_DATA REQUIREMENT
+Offline provisioning depends on an additional partition on the same USB stick:
+a FAT32 filesystem labelled
+.B MINT_DATA
+(created by
+.BR write\-usb.sh ,
+normally partition 3, or the first free partition slot in the ISO's MBR/GPT
+tables). Provisioning finds it by label at
+.I /dev/disk/by-label/MINT_DATA
+and mounts it read\-only at
+.IR /mnt/mint\-data ,
+bind\-mounting it at
+.I /target/opt/mint\-autoinstall
+for the offline APT repository. It fails if the
+.B MINT_DATA
+partition is missing, if
+.I debs/
+is missing, or if
+.I debs/Packages\.gz
+is missing.
+.PP
+Expected contents of
+.BR MINT_DATA :
+.TP
+.I ISO/<name>.iso
+Plain copy of the written installer ISO (~3.1 GB, required: provisioning fails
+if
+.I ISO/
+or any
+.I *.iso
+in it is missing). Retained at
+.I /var/lib/edumintation/iso/
+on the installed system.
+.TP
+.I debs/
+Local APT repository containing
+.I .deb
+files and
+.I Packages\.gz
+(required).
+.TP
+.I apps/verdad/, apps/freecad/, apps/prusaslicer/, apps/calibre/
+Required application payloads. Provisioning fails if any of these is missing.
+.TP
+.I apps/comaps/
+Optional CoMaps payload; if absent, provisioning logs a warning and skips
+CoMaps.
+.TP
+.I files/
+User files mirrored into the admin user's home (optional; a warning is logged
+if absent).
+.TP
+.I shared/
+Files copied to
+.I /srv/shared
+with read\-only permissions for the restricted learner (optional; an empty
+shared folder results if absent).
+.TP
+.I tools/
+\fBreplicate\-usb\.sh\fR, \fBwrite\-usb\.sh\fR and \fBedumintation\.sh\fR
+(copied when present) from the writer, retained at
+.I /var/lib/edumintation/tools/
+so the installed machine can clone its setup and run the TUI/doctor.
+.TP
+.I extra\-packages\.txt
+Optional package names for drop\-in
+.I .deb
+files.
+.TP
+.I base\-updates\.tsv
+Optional sorted base package upgrade list (\fIname\fR<TAB>\fIversion\fR<TAB>\fIsha256\fR)
+written by
+.BR refresh\-payload (1) " \-\-update\-base" .
+Provisioning installs the listed names from the local repository with
+.B "apt\-get \-\-no\-remove"
+and verifies each is at the recorded version, aborting on any proposed removal.
+.SH RETAINED DEPLOYED ARTIFACT
+After the package and shared folder stages, provisioning copies the deployed
+artifact from
+.B MINT_DATA
+to
+.I /target/var/lib/edumintation/
+(about 5.8 GB / 5.4 GiB, owned \fBroot:root\fR, mode \fBgo\-rwx\fR):
+.I iso/
+(retained ISO copies),
+.I payload/
+(\fIdebs/\fR, \fIapps/\fR, \fIfiles/\fR, \fIshared/\fR,
+\fIextra\-packages\.txt\fR, \fIbase\-updates\.tsv\fR when present, and a
+generated \fIinventory\.txt\fR),
+.IR tools/ ,
+which includes the replicator, writer and
+.I edumintation\.sh
+when present,
+.I baseline\-packages\.tsv
+(exact post\-provision \fIPackage\fR<TAB>\fIVersion\fR list, \fI#\fR comments
+allowed), and
+.I fingerprint\.sha256
+(checksums of the ISO(s), \fIpayload/debs/Packages\.gz\fR,
+\fIpayload/extra\-packages\.txt\fR, \fIpayload/base\-updates\.tsv\fR when
+present, \fIpayload/inventory\.txt\fR, and \fIbaseline\-packages\.tsv\fR).
+Provisioning checks for ISO + payload + a 512 MiB margin of free space on
+.I /target
+before copying and fails with a clear disk\-space error if short.
+.PP
+On the installed machine,
+.B "sudo /var/lib/edumintation/tools/replicate\-usb.sh \-\-device /dev/sdX"
+verifies the fingerprint, uses
+.I baseline\-packages\.tsv
+as the deployed baseline, reports base\-package version drift, and writes a new
+stick with selected extra packages, cloned
+.IR /srv/shared ,
+and optional admin files. Everything runs offline; see
+.BR replicate\-usb (1).
+.PP
+Changes to these files can be applied to an existing stick with
+.BR sync\-to\-stick (1)
+without rebuilding the ISO.
+.SH MAN PAGES
+The manual pages are kept in
+.I man/
+in the repository only; they are not baked into the ISO or installed on the
+target. They describe the user\-facing scripts:
+.TP
+.BR edumintation (1)
+.I man/edumintation.1
+\-\- interactive TUI/CLI entry point, status dashboard and doctor.
+.TP
+.BR build\-iso (1)
+.I man/build\-iso.1
+\-\- remaster the stock ISO.
+.TP
+.BR refresh\-payload (1)
+.I man/refresh\-payload.1
+\-\- build the offline payload.
+.TP
+.BR replicate\-usb (1)
+.I man/replicate\-usb.1
+\-\- clone an installed machine's deployed setup onto a blank USB stick.
+.TP
+.BR sync\-to\-stick (1)
+.I man/sync\-to\-stick.1
+\-\- update a mounted
+.B MINT_DATA
+in place.
+.TP
+.BR write\-usb (1)
+.I man/write\-usb.1
+\-\- destructively write the ISO and
+.B MINT_DATA
+to a USB stick.
+.TP
+.BR test\-vm (1)
+.I man/test\-vm.1
+\-\- QEMU/KVM test harness.
+.TP
+.BR mint\-driver\-check (1)
+.I man/mint\-driver\-check.1
+\-\- report and install NIC/GPU drivers on the installed system.
+.PP
+View any page from the repository root with
+.BR man\-db ,
+for example:
+.PP
+.nf
+man -l man/mint-autoinstall.7
+man -l man/write-usb.1
+.fi
+.PP
+The scripts also print their options with
+.BR \-\-help ;
+for example
+.B scripts/write\-usb.sh \-\-help
+or
+.B preseed/mint\-driver\-check.sh \-\-help\&.
+.SH FILES
+.TP
+.I preseed/mint.seed
+Ubiquity seed defining the hooks, site settings and automatic install answers.
+.TP
+.I preseed/preinstall.sh
+Live\-session pre\-install dialog, run from
+.BR partman/early_command .
+.TP
+.I preseed/provision.sh
+Offline post\-install provisioning, run from
+.BR ubiquity/success_command .
+.TP
+.I preseed/mint\-driver\-check.sh
+Driver report/install helper, installed to
+.I /usr/local/bin/mint\-driver\-check\.sh
+on the target.
+.TP
+.I /run/mint-autoinstall/second-user
+Root\-only file carrying the restricted learner's credentials from preinstall
+to provisioning in the live session.
+.TP
+.I /cdrom/preseed/
+Location of the preseed files in the live session.
+.TP
+.I /target
+Mount point of the installed system during provisioning.
+.TP
+.I /mnt/mint\-data
+Read\-only mount point for the
+.B MINT_DATA
+partition during provisioning.
+.TP
+.I /home/<admin>/README-first-boot.txt
+Admin first-boot checklist (also opened by Desktop/First Steps.desktop via
+/usr/local/bin/mint-first-steps).
+.TP
+.I /home/<admin>/edumintation-setup-report.txt
+Setup report listing PASS lines and warnings (1000:1000, 0644).
+.TP
+.I /home/<admin>/first-boot-warnings.txt
+First-boot warnings summary (1000:1000, 0644).
+.TP
+.I /home/<learner>/README-welcome.txt
+Restricted learner welcome note.
+.TP
+.I /etc/lightdm/lightdm.conf.d/90-edumintation-greeter-hint.conf
+Comment-only LightDM greeter hint; changes no login behavior.
+.TP
+.I /var/lib/edumintation/
+Retained deployed artifact on the installed system: \fIiso/\fR, \fIpayload/\fR,
+\fItools/\fR (including \fBedumintation\.sh\fR when present),
+\fIbaseline\-packages\.tsv\fR and \fIfingerprint\.sha256\fR
+(\fBroot:root\fR, \fBgo\-rwx\fR).
+.SH SEE ALSO
+.BR edumintation (1),
+.BR build\-iso (1),
+.BR refresh\-payload (1),
+.BR replicate\-usb (1),
+.BR sync\-to\-stick (1),
+.BR write\-usb (1),
+.BR test\-vm (1),
+.BR mint\-driver\-check (1),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

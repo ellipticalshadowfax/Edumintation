@@ -167,11 +167,15 @@ echo
 
 echo "== APT firmware candidates =="
 if command -v apt-cache >/dev/null 2>&1; then
-    apt-cache policy linux-firmware intel-microcode amd64-microcode 2>/dev/null | awk '
-        /^[a-zA-Z0-9_-]+:/ { pkg=$0 }
-        /Installed:/ { inst=$0 }
-        /Candidate:/ { print "  " pkg " " inst " " $0 }
-    ' | sed 's/  *$//'
+    if ! apt_out="$(apt-cache policy linux-firmware intel-microcode amd64-microcode 2>&1)"; then
+        echo "  (apt-cache policy failed: $apt_out)"
+    else
+        printf '%s\n' "$apt_out" | awk '
+            /^[a-zA-Z0-9_-]+:/ { pkg=$0 }
+            /Installed:/ { inst=$0 }
+            /Candidate:/ { print "  " pkg " " inst " " $0 }
+        ' | sed 's/  *$//'
+    fi
 else
     echo "  (apt-cache not available)"
 fi
@@ -254,7 +258,7 @@ install_drivers() {
     fi
 
     export DEBIAN_FRONTEND=noninteractive
-    local changed=0 failed=0 candidates cand
+    local changed=0 failed=0 candidates cand cand_out
     echo
     echo "== Updating package lists =="
     if ! apt-get update; then
@@ -290,7 +294,12 @@ install_drivers() {
         fi
     fi
 
-    candidates="$(apt-cache policy linux-firmware 2>/dev/null | awk '/Candidate:/ {print $2}')"
+    if ! cand_out="$(apt-cache policy linux-firmware 2>&1)"; then
+        echo "WARNING: apt-cache policy linux-firmware failed: $cand_out" >&2
+        failed=1
+        cand_out=""
+    fi
+    candidates="$(awk '/Candidate:/ {print $2}' <<< "$cand_out")"
     if [ -n "$candidates" ] && [ "$candidates" != "(none)" ]; then
         if ! dpkg-query -W -f='${Status}\n' linux-firmware 2>/dev/null | grep -q 'install ok installed' || [ "$firmware_issue" = "1" ]; then
             echo
@@ -308,7 +317,12 @@ install_drivers() {
 
     for pkg in intel-microcode amd64-microcode; do
         if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
-            cand="$(apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ {print $2}')"
+            if ! cand_out="$(apt-cache policy "$pkg" 2>&1)"; then
+                echo "WARNING: apt-cache policy $pkg failed: $cand_out" >&2
+                failed=1
+                cand_out=""
+            fi
+            cand="$(awk '/Candidate:/ {print $2}' <<< "$cand_out")"
             if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then
                 echo
                 echo "== Installing $pkg =="

@@ -43,8 +43,8 @@ d-i partman-auto/disk string __preinstall_required__
 d-i grub-installer/bootdev string __preinstall_required__
 d-i passwd/user-fullname string __preinstall_required__
 d-i passwd/username string __preinstall_required__
-d-i passwd/user-password string __preinstall_required__
-d-i passwd/user-password-again string __preinstall_required__
+d-i passwd/user-password password __preinstall_required__
+d-i passwd/user-password-again password __preinstall_required__
 # preinstall.sh overwrites auto-login, allow-weak and allow-empty at runtime.
 # allow-weak=true avoids debconf rejecting the operator's chosen password;
 # allow-empty=false prevents Ubiquity from silently creating a passwordless
@@ -57,7 +57,20 @@ d-i netcfg/get_hostname string __preinstall_required__
 # netcfg never asks the operator for a domain.
 d-i netcfg/get_domain string
 
-# Offline post-install provisioning runs after installation; reboot happens only
-# after provision.sh returns success.
-ubiquity ubiquity/success_command string /cdrom/preseed/provision.sh
-ubiquity ubiquity/reboot boolean true
+# Offline post-install provisioning runs after installation. Ubiquity's own
+# auto-reboot is disabled; provision.sh shows a completion prompt telling the
+# operator to remove the USB stick and only then reboots explicitly on success.
+# Failure/stop paths never reboot.
+#
+# Ubiquity ignores the exit status of success_command (frontend/base.py
+# run_success_cmd calls execute_root without checking its result), so a
+# crashing/stopped provision.sh would otherwise return to the "installation
+# complete" screen.  The wrapper in /preseed/success.sh tracks the exit code
+# and, on any non-zero result, writes a failure marker, logs to the console/
+# journal, shows a zenity error (when a display is available), and stays live
+# in a sleep loop so Ubiquity cannot present success or reboot.
+# Keep success_command short: a long quoted command string in this seed value
+# is truncated by the debconf seed parser (at backslash escapes), which makes
+# Ubiquity's `sh -c` fail with "Unterminated quoted string".
+ubiquity ubiquity/success_command string /cdrom/preseed/success.sh
+ubiquity ubiquity/reboot boolean false

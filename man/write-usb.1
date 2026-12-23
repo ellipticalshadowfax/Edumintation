@@ -1,0 +1,334 @@
+.TH WRITE-USB 1 "2026-12-21" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+write\-usb.sh \- write the remastered ISO to a USB stick and create a MINT_DATA partition
+.SH SYNOPSIS
+.B write\-usb.sh
+.B \-\-device
+.I /dev/sdX
+.RB [ \-\-yes ]
+.RI [ options ]
+.SH DESCRIPTION
+.B write\-usb.sh
+writes the remastered ISO to a USB whole\-disk device and creates a
+.B MINT_DATA
+partition in the first free partition slot (usually 3):
+.IP "0." 4
+runs preflight checks: payload
+.I debs/Packages.gz
+exists and passes
+.BR "gzip \-t" ;
+required app payloads exist
+.RI ( apps/verdad ,
+.IR apps/freecad ,
+.I apps/prusaslicer
+each with an AppImage, and
+.I apps/calibre
+with a tarball); the ISO contains
+.I /preseed/provision\.sh
+and an autoinstall boot entry (checked with
+.BR xorriso );
+warns if
+.I preseed/*
+is newer than the ISO or
+.I config/packages\.list
+is newer than
+.IR Packages\.gz .
+.IP "1." 4
+dd the hybrid ISO to the device (partitions 1 and 2 come from the ISO);
+.IP "2." 4
+append the
+.B MINT_DATA
+partition in the first free slot (usually 3) after the ISO, type 0x0c, 1 MiB
+aligned;
+.IP "3." 4
+run
+.B mkfs.vfat \-F32 \-n MINT_DATA
+on that partition;
+.IP "4." 4
+mount it and copy
+.I payload/
+.RB ( debs/ ", " apps/ ", " files/ ", " shared/ " and optional "
+.IR extra\-packages\.txt / base\-updates\.tsv ),
+copy the ISO to
+.IR ISO/ <name> .iso,
+and copy
+.BR write\-usb.sh ,
+.B replicate\-usb.sh
+and
+.B edumintation.sh
+from the script's own directory into
+.IR tools/
+.RB ( edumintation\.sh
+is copied when present);
+.IP "5." 4
+post\-write verify the copied ISO size,
+.IR Packages\.gz ,
+required app dirs and tools, then unmount.
+.PP
+The target must hold the ISO partitions plus the payload, the ISO file copy
+in
+.BR MINT_DATA ,
+and a 128 MiB margin; the minimum size is computed dynamically from the ISO
+and payload (measured about 9.0 GB / 8.4 GiB with the full payload; a 16 GB
+stick is the practical recommendation). The script refuses a smaller device
+before any write.
+.PP
+Device identity (canonical path, major:minor, model, serial, WWN/by\-id, size)
+is captured at validation and re\-verified after the interactive prompt/wait
+and before every destructive step (dd, partition\-table update,
+.BR mkfs.vfat ,
+mount/copy). Symlinks anywhere in the payload/shared/files inputs are allowed and
+dereferenced to regular files/directories with a warning listing the count and
+sample target paths (broken links, symlink loops, and links or direct entries to
+special files such as FIFOs/devices/sockets are refused; size checks follow
+symlinks).
+Writers are serialized by a cross\-process
+.B flock
+on the
+.I /run/lock
+directory inode
+(environment
+.B EDUMINTATION_USB_LOCK_DIR
+overrides the directory; legacy
+.B EDUMINTATION_USB_LOCK
+accepted; fallback
+.I /tmp
+when
+.I /run/lock
+is missing).
+.PP
+.B \-\-device
+is required. On a TTY, without
+.BR \-\-yes ,
+the script displays the disk model/serial/size and asks for confirmation
+before writing; when standard input is not a TTY it requires
+.BR \-\-yes .
+With no arguments the script prints usage and exits without touching any
+device. It must be run as root. The target device must be a whole USB/removable
+disk. The script displays the disk name, model, serial and size, the ISO path,
+the chosen partition number and the payload path before writing.
+.PP
+The
+.B MINT_DATA
+partition slot is the first free slot in the ISO's MBR and GPT tables, so it is
+usually partition 3 (\fI/dev/sdX3\fR) but may differ; mount it by label
+(\fBMINT_DATA\fR) rather than by device number.
+.SH OPTIONS
+.TP
+.BI \-\-device " /dev/sdX"
+Whole\-disk block device to overwrite. Required and destructive. Must be an
+absolute
+.I /dev/...
+path.
+.TP
+.BR \-\-yes ", " \-y
+Confirm non\-interactively. Required when standard input is not a TTY; on a
+TTY the script prompts after showing the device model/serial/size unless this
+option is supplied.
+.TP
+.BI \-\-iso " PATH"
+Remastered ISO (default:
+.IR out/linuxmint\-22\.3\-autoinstall\.iso
+in the repository root).
+.TP
+.BI \-\-payload " DIR"
+Payload directory to copy (default:
+.IR payload/
+in the repository root).
+.TP
+.B \-\-no\-copy
+Create and format
+.B MINT_DATA
+but skip copying
+.IR payload/ ,
+.IR ISO/ ,
+and
+.IR tools/ ;
+.B MINT_DATA
+is left empty.
+.TP
+.BR \-h ", " \-\-help
+Show help and do nothing.
+.SH ENVIRONMENT
+.TP
+.BR ISO " (default: " "<repo>/out/linuxmint\-22.3\-autoinstall\.iso" ")"
+Remastered ISO path when
+.B \-\-iso
+is not given.
+.TP
+.BR PAYLOAD " (default: " "<repo>/payload" ")"
+Payload directory when
+.B \-\-payload
+is not given.
+.TP
+.BR PRESEED_DIR " (default: " "<repo>/preseed" ")"
+Preseed directory checked for stale\-artifact warnings.
+.TP
+.B EDUMINTATION_USB_LOCK_DIR
+Optional override for the directory whose inode is
+.BR flock ed
+as the cross\-process USB writer lock (default
+.IR /run/lock ).
+.TP
+.B EDUMINTATION_USB_LOCK
+Legacy alias: accepts either a directory to lock or a lock\-file path, in
+which case the file's parent directory is locked.
+.SH SAFETY
+This script is destructive: it erases the whole target device, including every
+existing partition and any existing
+.BR MINT_DATA .
+It refuses to run without
+.BR \-\-device ,
+requires root, requires
+.B \-\-yes
+when non\-interactive, and checks that the target passes all of the following
+before any write:
+.IP \(bu 2
+preflight payload and ISO validation passed (valid
+.I debs/Packages.gz
+via
+.BR "gzip \-t" ,
+required
+.I apps/verdad ,
+.I apps/freecad ,
+.I apps/prusaslicer ,
+.I apps/calibre ,
+and an ISO containing
+.I /preseed/provision\.sh
+and an autoinstall boot entry; stale
+.I preseed/*
+or
+.I config/packages\.list
+produces a warning/confirmation);
+.IP \(bu 2
+the path is an absolute
+.I /dev/...
+block device that exists and is not read\-only;
+.IP \(bu 2
+the target is a whole disk, not a partition (pass
+.IR /dev/sdb ,
+not
+.IR /dev/sdb1 );
+.IP \(bu 2
+the target is a removable or USB device (checked with
+.BR lsblk );
+.IP \(bu 2
+the target does not host the running root filesystem, has no mounted
+filesystems, is not in use as swap, and has no layered block devices or
+active holders (LVM, dm\-crypt, MD RAID, multipath; checked even when
+unmounted);
+.IP \(bu 2
+the device's canonical path, major:minor, model, serial, WWN/by\-id and size
+have not changed, it has not become read\-only/mounted/partitioned/held, and
+the payload tree has no broken symlinks, symlink loops, or links/direct
+entries to special files (ordinary symlinks are dereferenced with a warning
+when copying);
+.IP \(bu 2
+the ISO exists, is at least 1 MiB, and has a parseable hybrid partition table;
+.IP \(bu 2
+the device is large enough for the ISO plus the
+.B MINT_DATA
+partition (computed minimum includes ISO partitions + payload + ISO copy +
+128 MiB margin);
+.IP \(bu 2
+the payload directory exists unless
+.B \-\-no\-copy
+is used.
+.PP
+Identify the stick with
+.B lsblk
+before running the script. Double\-check that the device really is the stick,
+not a system disk.
+.SH FILES
+.TP
+.I out/linuxmint\-22.3\-autoinstall\.iso
+Default remastered ISO.
+.TP
+.I payload/
+Default payload copied to
+.IR MINT_DATA :
+.IR debs/ ", " apps/ ", " files/ ", " shared/ ,
+and optional
+.I extra\-packages.txt
+or
+.IR base\-updates.tsv .
+.TP
+.I /dev/sdX1
+ISO9660 remastered ISO partition (from the ISO).
+.TP
+.I /dev/sdX2
+VFAT EFI System Partition, about 5 MiB (from the ISO).
+.TP
+.I /dev/sdX3
+FAT32
+.B MINT_DATA
+partition in the first free slot (usually 3), holding
+.IR debs/ ", " apps/ ", " files/ ", " shared/ ,
+.I tools/
+(\fBwrite\-usb.sh\fR, \fBreplicate\-usb.sh\fR, and \fBedumintation.sh\fR when
+present),
+.IR ISO/ <name> .iso,
+and optional
+.IR extra\-packages\.txt
+or
+.IR base\-updates\.tsv .
+.SH EXIT STATUS
+.TP
+.B 0
+Stick written successfully, or help shown (or usage printed with no arguments).
+.TP
+.B 1
+Error: not root, missing required tool, device rejected by a safety check,
+device identity/state changed before a destructive step, another writer holds
+the USB lock, a broken symlink, symlink loop, or special file link/entry in
+payload inputs, device too small for ISO + payload + ISO copy + margin, ISO or payload invalid, or a
+write/format/copy step failed.
+.TP
+.B 2
+Refused because
+.B \-\-device
+is missing,
+.B \-\-yes
+is missing when standard input is not a TTY, or invalid command\-line usage.
+.SH EXAMPLES
+Identify the USB stick:
+.PP
+.nf
+lsblk -o NAME,SIZE,MODEL,SERIAL,TRAN,MOUNTPOINT
+.fi
+.PP
+Write the stick (erases the whole device; replace
+.I /dev/sdX
+with the stick's whole\-disk device):
+.PP
+.nf
+sudo scripts/write-usb.sh --device /dev/sdX --yes
+.fi
+.PP
+Use a different ISO or payload directory, or create
+.B MINT_DATA
+without copying the payload:
+.PP
+.nf
+sudo scripts/write-usb.sh --device /dev/sdX --yes \\
+  --iso out/linuxmint-22.3-autoinstall.iso --payload payload
+sudo scripts/write-usb.sh --device /dev/sdX --yes --no-copy
+.fi
+.PP
+Show help:
+.PP
+.nf
+scripts/write-usb.sh --help
+.fi
+.SH SEE ALSO
+.BR edumintation (1),
+.BR build\-iso (1),
+.BR refresh\-payload (1),
+.BR replicate\-usb (1),
+.BR sync\-to\-stick (1),
+.BR test\-vm (1),
+.BR mint\-autoinstall (7),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

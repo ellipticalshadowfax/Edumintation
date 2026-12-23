@@ -1,0 +1,364 @@
+.TH TEST-VM 1 "2026-12-21" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+test\-vm.sh \- QEMU/KVM BIOS/UEFI test harness for the autoinstall ISO and payload
+.SH SYNOPSIS
+.B test\-vm.sh
+.I action
+.RI [ options ]
+.RI [ args ]
+.SH DESCRIPTION
+.B test\-vm.sh
+runs the remastered ISO in a QEMU/KVM virtual machine for offline testing of
+the installer, dialogs and provisioning. On
+.B start
+it checks required tools (and OVMF when
+.BR \-\-mode " uefi" )
+before
+.B \-\-fresh
+deletes any disks, creates qcow2 target disk(s) and a FAT32
+.B MINT_DATA
+image populated from
+.I payload/
+if they do not exist, then boots the ISO. The VM runs with
+.B \-nic none
+(no network). It exposes an HMP monitor socket and a QMP socket in the work
+directory and tracks the running QEMU process with a pid file. The active VM is
+recorded in
+.IR $SCRATCH/mint\-vm\-current ;
+.B status, stop, screenshot, key, type, hmp
+and
+.B qmp
+default to the active VM when
+.BR \-\-mode ,
+.B \-\-name
+or
+.B \-\-work
+is omitted (falling back to the only running
+.IR $SCRATCH/mint\-vm\-*/qemu\.pid ).
+If no VM is running but the marker file exists, helper actions and
+.B clean
+use the recorded work directory; clean also removes the marker.
+.B start
+refuses to run if any VM under
+.I $SCRATCH
+is already running. Helper actions drive the VM through the monitor sockets,
+capture screenshots, inspect an installed disk with guestfish, or boot an
+installed target disk directly.
+.PP
+The tool does not touch real disks. Every disk, image, variable file, pid file
+and socket it creates or deletes lives inside its work directory (by default
+.I $SCRATCH/mint\-vm\-bios
+or
+.I $SCRATCH/mint\-vm\-uefi
+under
+.I ${XDG_CACHE_HOME:-$HOME/.cache}/mint\-autoinstall/scratch
+or a
+.B \-\-work
+or
+.B \-\-name
+directory). Only qcow2 target images and the FAT32
+.I mint_data.img
+file inside that directory are written.
+.SH ACTIONS
+.TP
+.B start
+Create disks and the
+.B MINT_DATA
+image if needed and boot the ISO. Refuses if any VM under
+.I $SCRATCH
+is already running (not only the same work directory).
+.TP
+.B stop
+Shut down the VM and remove its pid file (defaults to active VM).
+.TP
+.B status
+Show whether the VM is running and its work directory (defaults to active VM).
+.TP
+.BI screenshot " [FILE]"
+Save a PNG screenshot (default:
+.IR WORK/screenshot\-<ts>\.png ,
+defaulting to the active VM).
+Requires ImageMagick
+.B convert
+(the script checks for
+.B convert
+before the screendump).
+The path must not contain whitespace.
+.TP
+.BI key " <combo> " ...
+Send HMP
+.B sendkey
+combos, for example
+.B key down ret
+or
+.BR "key ctrl c" .
+.TP
+.BI type " <text>"
+Type ASCII text using a sendkey mapping for letters and digits.
+.TP
+.BI hmp " <command>"
+Send a raw HMP monitor command.
+.TP
+.BI qmp " <json>"
+Send a QMP command, for example
+.BR '{"execute":"query\-status"}' .
+.TP
+.B clean
+Stop the VM and delete its work directory (disks included). Requires
+confirmation, or
+.B \-\-yes
+for non\-interactive use. Also removes the active\-VM marker when it points here.
+.TP
+.BI check\-installed " DISK"
+Try to inspect an installed qcow2 via
+.B guestfish
+(from
+.BR libguestfs\-tools );
+may be blocked if the host
+.I /boot/vmlinuz
+is unreadable. Use
+.B boot\-installed
+as the fallback.
+.TP
+.B boot\-installed
+Boot
+.I target1.qcow2
+directly (no ISO) for visual checks. Requires an existing
+.IR target1\.qcow2 .
+.SH OPTIONS
+.TP
+.BI \-\-scratch " DIR"
+Scratch root for VM work directories (default:
+.IR $SCRATCH ,
+normally
+.IR ${XDG_CACHE_HOME:-$HOME/.cache}/mint\-autoinstall/scratch ).
+Alias for setting
+.BR SCRATCH .
+.TP
+.BR \-\-mode " bios|uefi"
+Firmware mode (default:
+.BR bios ).
+.B uefi
+uses OVMF firmware (located under
+.I /usr/share/OVMF
+or
+.IR /usr/share/ovmf ).
+.TP
+.BI \-\-iso " PATH"
+Remastered ISO (default:
+.IR out/linuxmint\-22.3\-autoinstall\.iso
+in the repository root).
+.TP
+.BI \-\-payload " DIR"
+Payload directory to copy into the
+.B MINT_DATA
+image (default:
+.I payload/
+in the repository root). If it is missing or empty, a dummy layout is created.
+.TP
+.BI \-\-work " DIR"
+Work directory. The default is
+.I $SCRATCH/mint\-vm\-bios
+or
+.IR $SCRATCH/mint\-vm\-uefi .
+.TP
+.BI \-\-name " NAME"
+Use work directory
+.I $SCRATCH/mint\-vm\-<NAME>
+instead of the mode\-derived directory.
+.TP
+.BI \-\-targets " N"
+Number of qcow2 target disks to create (default: 1).
+.TP
+.BI \-\-target\-size " SIZE"
+Virtual size per target disk (default: 40G).
+.TP
+.BI \-\-mem " MB"
+RAM in MiB (default: 4096).
+.TP
+.BI \-\-smp " N"
+vCPUs (default: 2).
+.TP
+.BI \-\-data\-size " SIZE"
+.B MINT_DATA
+image size (default: 512M). The image is automatically enlarged to payload
+\(mu 1.5 + 128 MiB when the payload does not fit, so the default is bumped for a
+full payload.
+.TP
+.B \-\-fresh
+Recreate target disks and the
+.B MINT_DATA
+image on start. Prints what will be deleted; prompts unless
+.B \-\-yes
+is given. Required tool and OVMF checks run before any disks are deleted.
+.TP
+.BI \-\-hold\-ms " N"
+Key hold time for sendkey (default: 100).
+.TP
+.BR \-\-yes ", " \-y
+Skip confirmation prompts for
+.B \-\-fresh
+and
+.BR clean .
+Required when standard input is not a TTY.
+.TP
+.BR \-h ", " \-\-help
+Show help and exit.
+.SH ENVIRONMENT
+.TP
+.BR SCRATCH " (default: " "${XDG_CACHE_HOME:-$HOME/.cache}/mint\-autoinstall/scratch" ")"
+Parent directory for default work directories (override with
+.BR \-\-scratch ).
+.TP
+.BR MODE " (default: " "bios" ")"
+Default firmware mode.
+.TP
+.B NAME
+Default VM name used for the work directory.
+.TP
+.B WORK
+Default work directory.
+.TP
+.B ISO
+Default remastered ISO path.
+.TP
+.B PAYLOAD
+Default payload directory.
+.TP
+.BR TARGETS " (default: 1), " TARGET_SIZE " (default: 40G), " MEM " (default: 4096), " SMP " (default: 2), " DATA_SIZE " (default: 512M), " HOLD_MS " (default: 100), " TARGET_RESERVE_GIB " (default: 20)"
+Defaults for the corresponding options. Options override these environment
+variables; all are documented in
+.BR \-\-help .
+.SH SAFETY
+The harness runs with
+.B umask 077
+and keeps its work directory mode \fB0700\fR and its QMP/HMP monitor sockets
+mode \fB0700\fR (private to the invoking user). It uses only files in its work
+directory. It never writes to host
+block devices. Destructive actions are limited to the work directory:
+.B \-\-fresh
+recreates target qcow2 disks and the
+.B MINT_DATA
+image;
+.B clean
+deletes the whole work directory; and
+.B stop
+terminates the QEMU process recorded in the work directory's pid file. Both
+.B \-\-fresh
+and
+.B clean
+prompt for confirmation, and require
+.B \-\-yes
+when standard input is not a TTY. Do not point
+.B \-\-work
+at a directory containing unrelated files, because
+.B clean
+deletes it.
+.PP
+.B start
+and
+.B \-\-fresh
+also run a free\-space preflight on the nearest existing parent of the work
+directory before creating assets: the auto\-sized MINT_DATA image (current
+blocks reclaimable when recreated), TARGET_RESERVE_GIB GiB per new target
+qcow2 (default 20), and a 128 MiB margin must fit in available space.
+.SH FILES
+.TP
+.I WORK/target1.qcow2 (and targetN.qcow2)
+Sparse qcow2 target disks.
+.TP
+.I WORK/mint_data.img
+FAT32 image labelled
+.BR MINT_DATA ,
+built from
+.I payload/
+with
+.B mkfs.vfat
+and
+.BR mcopy .
+.TP
+.I $SCRATCH/mint\-vm\-current
+Path of the active VM work directory (used by helper actions when
+\fB\-\-mode\fR/\fB\-\-name\fR/\fB\-\-work\fR are omitted; normally under the scratch root).
+.TP
+.I WORK/qemu.pid
+PID file of the running QEMU process.
+.TP
+.I WORK/qmp.sock, WORK/hmp.sock
+QMP and HMP monitor sockets, mode 0700.
+.TP
+.I WORK/run.env
+Recorded action, mode, ISO and work directory for helper actions: plain
+percent\-escaped \fIKEY\fR=\fIvalue\fR lines (\fIACTION\fR, \fIMODE\fR,
+\fIISO\fR, \fIWORK\fR) parsed with shell builtins only. It is never
+shell\-sourced or evaluated (values with spaces/special characters are
+percent\-encoded).
+.TP
+.I WORK/OVMF_VARS.fd
+UEFI variable store copy in the
+.B uefi
+mode.
+.SH EXIT STATUS
+.TP
+.B 0
+Action completed, or help shown.
+.TP
+.B 1
+Error: missing required tool, ISO or disk missing, VM not running or already
+running, confirmation aborted, or QEMU/monitor operation failed.
+.TP
+.B 2
+Invalid command\-line usage, unknown action or invalid
+.BR \-\-mode .
+.SH EXAMPLES
+Boot a fresh BIOS VM with a 3 GB
+.B MINT_DATA
+image:
+.PP
+.nf
+scripts/test-vm.sh start --mode bios --fresh --data-size 3G
+.fi
+.PP
+Capture a screenshot, send keys and type text:
+.PP
+.nf
+scripts/test-vm.sh screenshot --mode bios /tmp/bios.png
+scripts/test-vm.sh key --mode bios tab ret
+scripts/test-vm.sh type --mode bios 'mint-test'
+.fi
+.PP
+Check status, then stop the VM (both default to the active VM recorded in
+$SCRATCH/mint-vm-current when mode/name/work are omitted):
+.PP
+.nf
+scripts/test-vm.sh status
+scripts/test-vm.sh stop
+.fi
+.PP
+Use a different scratch root:
+.PP
+.nf
+scripts/test-vm.sh start --mode bios --scratch /path/to/scratch --fresh
+.fi
+.PP
+Boot the installed target disk directly, or remove the work directory:
+.PP
+.nf
+scripts/test-vm.sh boot-installed --mode bios
+scripts/test-vm.sh clean --mode bios --yes
+.fi
+.PP
+Show help:
+.PP
+.nf
+scripts/test-vm.sh --help
+.fi
+.SH SEE ALSO
+.BR edumintation (1),
+.BR build\-iso (1),
+.BR write\-usb (1),
+.BR mint\-autoinstall (7),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.
