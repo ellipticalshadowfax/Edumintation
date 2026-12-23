@@ -54,6 +54,9 @@ PKGS=(
     dict
     dictd
     dict-gcide
+    dict-wn
+    dict-freedict-eng-spa
+    dict-freedict-spa-eng
     goldendict-ng
     goldendict-wordnet
     wordnet

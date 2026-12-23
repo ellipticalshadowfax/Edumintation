@@ -3,7 +3,7 @@
 # Consumed ONLY by scripts/refresh-payload.sh to fetch the offline payload
 # .debs into payload/debs/. It is NOT read by the installer or provisioner at
 # boot: preseed/provision.sh has a hardcoded PKGS=(...) array that MUST be kept
-# in sync with the package names below (48 entries).
+# in sync with the package names below (51 entries).
 #
 # Syntax contract:
 #   - One or more package names per line (whitespace-separated).
@@ -23,7 +23,10 @@ klavaro                    # typing tutor
 mc
 dict                       # dictionary client
 dictd                      # dictionary server (required by provision.sh enable_dictd_service)
-dict-gcide                 # GCIDE dictionary data for dictd
+dict-gcide                 # GCIDE English dictionary for dictd
+dict-wn                    # WordNet English database for dictd/dict (synonyms/thesaurus)
+dict-freedict-eng-spa      # English-Spanish dictionary for dictd/dict
+dict-freedict-spa-eng      # Spanish-English dictionary for dictd/dict
 goldendict-ng
 goldendict-wordnet         # WordNet data for GoldenDict-ng
 wordnet                    # WordNet lexical database + CLI (wn, wordnet)
