@@ -10,6 +10,12 @@ sudo scripts/edumintation.sh
 
 It provides a status dashboard, guided Build ISO / Fetch payload / Write USB / Sync changes / Test VM / Clone machine actions, and a doctor preflight. The interactive menu (including `--no-tui`) requires root; a non-root invocation exits 1 with a `sudo` hint. Non-interactive checks — `scripts/edumintation.sh status` and `scripts/edumintation.sh doctor` (exit 0 when there are no failures, 1 otherwise) — work as your normal user or root.
 
+*(firstly, something not generated with AI)*
+
+I realize that making ready-to-use PC's for families with little or no Internet access is a niche. Projects like Edubuntu already exist, and there's no real shortage of education focused OS. Yet, it seems these are either focused on institutional deployments, Internet connectivity, or shall I say "competent" users. This projects focuses on none of those. Instead, it creates machines ready for offline use, and offline replication. No need for extra media, or Internet to re-download the core application set. One stick, a few brief steps, and you have a ready-to-use system that has basic user permissions and isolation from first boot. It is intended to be ran completely offline. It is intended for use by non-computer savy individuals. (If it falls short on that point, open an issue and let me know. I am computer savy, so sometimes I miss stuff.) There's a basic program set: it's not made to be the-last-OS-you'll-use, but a solid base that fulfills most needs. 
+
+*(now back to the AI slop....)*
+
 A finished machine has:
 
 - **Two accounts** — an admin/parent account with full `sudo` and a private (`0700`) home that the learner cannot read, and a restricted learner account with no admin rights.
@@ -163,6 +169,8 @@ The two checksums must match, and `MINT_DATA` should contain:
 `write-usb.sh` runs the same checks itself before reporting success. For the VM test pass criteria and post-install account checks, see [`docs/SETUP.md`](docs/SETUP.md) sections **VM verification points** and **Before your first real install**.
 
 ## How it works
+
+## What it does
 
 1. Boots a remastered Linux Mint 22.3 ISO (stock squashfs, kernel and initrd untouched; only boot entries and `/preseed` are added) into Ubiquity's automatic mode.
 2. Runs a read-only `MINT_DATA` preflight before any disk is touched (payload index, required app payloads, `ISO/*.iso`), then shows a safety dialog listing internal disks with device, size, bus, model, serial/WWN and empty-vs-has-data state. The installer USB is excluded. Unknown-size and <8 GiB disks are refused; 8–16 GiB disks warn (offline provisioning/cloning need more, 16 GB+ recommended) and require explicit confirmation; the selected disk always needs an explicit erase confirmation. A non-blocking warning appears if an Ethernet/Wi-Fi adapter has no kernel driver bound.
