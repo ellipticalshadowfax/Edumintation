@@ -3,7 +3,7 @@
 # Consumed ONLY by scripts/refresh-payload.sh to fetch the offline payload
 # .debs into payload/debs/. It is NOT read by the installer or provisioner at
 # boot: preseed/provision.sh has a hardcoded PKGS=(...) array that MUST be kept
-# in sync with the package names below (51 entries).
+# in sync with the package names below (52 entries).
 #
 # Syntax contract:
 #   - One or more package names per line (whitespace-separated).
@@ -37,6 +37,7 @@ libpoppler-cpp0t64         # poppler C++ API (version-locked to libpoppler134)
 network-manager-openvpn
 network-manager-openvpn-gnome
 recoll
+testdisk                   # partition/file recovery tools (photorec, testdisk)
 
 # Restricted-learner / parental controls / educational software
 quota                      # ext4 user quota tools (required by provision.sh setup_user_quota)

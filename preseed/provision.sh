@@ -67,6 +67,7 @@ PKGS=(
     network-manager-openvpn
     network-manager-openvpn-gnome
     recoll
+    testdisk
     # Restricted-learner / parental controls / educational software
     quota
     timekpr-next
