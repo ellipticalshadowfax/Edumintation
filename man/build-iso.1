@@ -1,4 +1,4 @@
-.TH BUILD-ISO 1 "2026-12-21" "Edumintation" "Mint Autoinstaller Manual"
+.TH BUILD-ISO 1 "2026-12-24" "Edumintation" "Mint Autoinstaller Manual"
 .SH NAME
 build\-iso.sh \- remaster the Linux Mint 22.3 ISO with preseed files and an autoinstall boot entry
 .SH SYNOPSIS
@@ -13,20 +13,34 @@ overlays
 .I preseed/
 at
 .IR /preseed ,
+overlays
+.I man/
+at
+.IR /preseed/man ,
 replays the El Torito and isohybrid boot metadata with
 .BR xorriso ,
-and verifies the BIOS and UEFI boot images and the preseed file contents of the
-output ISO. The stock casper UUID is read from the ISO's own boot configuration.
+and verifies the BIOS and UEFI boot images, the preseed file contents and the
+target helper/application man pages of the output ISO. The stock casper UUID is
+read from the ISO's own boot configuration.
 .PP
-Run it from the repository root. The stock ISO, the output ISO and the preseed
-directory are selected with environment variables. Before touching any output
-or work directory the script validates that the mandatory preseed files
+Run it from the repository root. The stock ISO, the output ISO, the preseed
+directory and the man page directory are selected with environment variables.
+Before touching any output or work directory the script validates that the
+mandatory preseed files
 .RB ( mint.seed ,
 .BR preinstall.sh ,
 .BR provision.sh ,
 .BR mint\-driver\-check.sh )
-exist and are non\-empty. It refuses to build if the stock ISO is missing, if
-the preseed directory is missing or empty, if any mandatory preseed file is
+exist and are non\-empty, and that
+.BR mint\-driver\-check.1 ,
+.BR mint\-user\-limit.1 ,
+.BR mint\-first\-steps.1
+and
+.BR mint\-autoinstall.7
+exist and are non\-empty under
+.BR MAN_DIR .
+It refuses to build if the stock ISO is missing, if
+the preseed or man directory is missing or empty, if any mandatory file is
 missing/empty, or if the output path is the same file as the stock ISO.
 Missing required tools produce install hints. The script requires
 .BR xorriso ,
@@ -47,7 +61,8 @@ selects the parent directory for temporary build files.
 .BR \-h ", " \-\-help
 Show usage, including the current resolved values of
 .BR STOCK_ISO ,
-.B PRESEED_DIR
+.BR PRESEED_DIR ,
+.BR MAN_DIR
 and
 .BR OUT_ISO ,
 and exit.
@@ -67,6 +82,25 @@ and
 .BR mint\-driver\-check.sh )
 to overlay at
 .IR /preseed .
+.TP
+.BR MAN_DIR " (default: " "man/" ")"
+Directory of roff manual pages to overlay at
+.IR /preseed/man .
+It must contain non\-empty target helper pages
+.RB ( mint\-driver\-check.1 ,
+.BR mint\-user\-limit.1 ,
+.BR mint\-first\-steps.1 ,
+.BR mint\-autoinstall.7 )
+and application launcher pages
+.RB ( verdad.1 ,
+.BR freecad.1 ,
+.BR prusa-slicer.1 ,
+.BR calibre.1 ,
+.BR openrocket.1 ,
+.BR comaps.1 ),
+which provisioning installs under
+.I /usr/share/man
+on the target.
 .TP
 .BR OUT_ISO " (default: " "out/linuxmint\-22.3\-autoinstall\.iso" ")"
 Output path for the remastered autoinstall ISO. It must not be the same file as

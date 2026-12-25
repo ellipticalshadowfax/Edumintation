@@ -1,0 +1,38 @@
+.TH FREECAD 1 "2026-12-24" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+freecad \- launch the FreeCAD AppImage
+.SH SYNOPSIS
+.B freecad
+.RI [ arguments ]
+.SH DESCRIPTION
+.B freecad
+is the launcher installed by Edumintation provisioning at
+.IR /usr/local/bin/freecad .
+It executes
+.I /opt/freecad/FreeCAD.AppImage
+with the supplied arguments; the desktop entry passes opened files with
+.BR %F .
+The default payload carries FreeCAD 26.3 Linux x86_64 AppImage.
+.SH FILES
+.TP
+.I /opt/freecad/FreeCAD.AppImage
+The FreeCAD application AppImage.
+.TP
+.I /usr/local/bin/freecad
+Wrapper script that checks the AppImage is executable and
+.BR exec s
+it.
+.TP
+.I /usr/share/applications/freecad.desktop
+Desktop entry and icon registration.
+.SH NOTES
+The AppImage is run directly from
+.IR /opt/freecad/ ;
+FreeCAD stores user preferences and documents in the user's normal locations.
+.SH SEE ALSO
+.BR mint-autoinstall (7),
+.BR edumintation (1),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

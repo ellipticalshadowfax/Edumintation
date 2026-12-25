@@ -35,7 +35,10 @@ with
 .BR dpkg\-scanpackages ;
 .IP \(bu 2
 downloads the latest stable FreeCAD x86_64 AppImage, the pinned PrusaSlicer
-2.8.1 official AppImage and the Calibre x86_64 tarball into
+2.8.1 official AppImage, the Calibre x86_64 tarball, and the pinned OpenRocket
+24.12 official Linux installer (unpacked at build time into
+.IR OpenRocket\-24.12\-linux\-x86_64\.tar\.gz
+with its bundled JRE 17) into
 .IR payload/apps/ ,
 with README files recording URL, version and sha256;
 .IP \(bu 2
@@ -97,8 +100,8 @@ It is safe to re\-run: existing downloads are reused and
 is rebuilt. Internet access is required on the build host.
 .B \-\-skip\-apps
 is for a basic repository\-only build; it warns that provisioning requires
-Verdad, FreeCAD, PrusaSlicer and Calibre app payloads and will fail at install
-time unless
+Verdad, FreeCAD, PrusaSlicer, Calibre and OpenRocket app payloads and will fail
+at install time unless
 .I payload/apps/
 already contains them. When run as root/sudo, the default
 .B SWORD_SRC
@@ -160,8 +163,9 @@ own
 is trusted by path.
 .TP
 .B \-\-skip\-apps
-Skip FreeCAD, PrusaSlicer, Calibre and Verdad staging (APT repository only).
-Warns that provisioning requires all four app payloads and will fail unless
+Skip FreeCAD, PrusaSlicer, Calibre, Verdad and OpenRocket staging (APT
+repository only).
+Warns that provisioning requires all five app payloads and will fail unless
 they are already present under
 .IR payload/apps/ .
 .TP
@@ -251,12 +255,17 @@ packages plus
 .IR Packages.gz .
 .TP
 .I payload/apps/
-Downloaded AppImages and tarballs, with per\-app README and sha256 files. The
-Verdad directory README records source, version, sha256 and destinations
+Downloaded AppImages, tarballs and bundles, with per\-app README and sha256
+files. The Verdad directory README records source, version, sha256 and
+destinations
 .RB ( /opt/verdad/verdad.AppImage ,
 .IR /usr/local/bin/verdad ,
 .IR /usr/share/applications/verdad.desktop ,
 icon).
+The OpenRocket directory holds
+.I OpenRocket\-24.12\-linux\-x86_64\.tar\.gz
+(unpacked launcher, jar, bundled JRE 17 and install4j runtime), installed to
+.IR /opt/openrocket/ .
 .TP
 .I payload/files/
 User files to copy into the admin home, including mirrored

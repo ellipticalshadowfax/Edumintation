@@ -1,0 +1,51 @@
+.TH VERDAD 1 "2026-12-24" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+verdad \- launch the Verdad Bible-study AppImage
+.SH SYNOPSIS
+.B verdad
+.RI [ arguments ]
+.SH DESCRIPTION
+.B verdad
+is the launcher installed by Edumintation provisioning at
+.IR /usr/local/bin/verdad .
+It executes
+.I /opt/verdad/verdad.AppImage
+with the supplied arguments, which is the self\-contained Verdad Linux
+x86_64 AppImage copied from the
+.B MINT_DATA
+payload.
+The desktop launcher
+.I /usr/share/applications/verdad.desktop
+invokes the same wrapper.
+.SH FILES
+.TP
+.I /opt/verdad/verdad.AppImage
+The Verdad application AppImage (version 0.8.0 in the default payload).
+.TP
+.I /usr/local/bin/verdad
+Wrapper script that checks the AppImage is executable and
+.BR exec s
+it.
+.TP
+.I /usr/share/applications/verdad.desktop
+Desktop entry.
+.TP
+.I /srv/shared/.sword
+Shared read\-only SWORD modules, symlinked as
+.I ~/.sword
+for both the admin and restricted learner accounts.
+.TP
+.I ~/.config/verdad
+Per\-user Verdad study pads, tags, plans and index; not shared.
+.SH NOTES
+SWORD modules are shared read\-only; per\-user data stays in the user's
+config directory. The AppImage is run directly from
+.IR /opt/verdad/ ,
+so no FUSE mount is required.
+.SH SEE ALSO
+.BR mint-autoinstall (7),
+.BR edumintation (1),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

@@ -6,8 +6,8 @@
 # after the OS has been copied to /target.  Runs in the live environment as root
 # and works entirely offline from the FAT32 MINT_DATA partition:
 #   debs/ (local APT repo), extra-packages.txt (drop-in .debs),
-#   apps/verdad, apps/freecad, apps/prusaslicer, apps/calibre, apps/comaps,
-#   files/, shared/
+#   apps/verdad, apps/freecad, apps/prusaslicer, apps/calibre, apps/openrocket,
+#   apps/comaps, files/, shared/
 #
 # Customization cheat-sheet:
 #   PKGS                  packages installed from the offline repo (below);
@@ -793,6 +793,58 @@ apt_local_stage() {
         umount "$PAYLOAD_MNT" >>"$LOG" 2>&1 || true
     fi
     rmdir "$PAYLOAD_MNT" 2>/dev/null || true
+    return 0
+}
+
+# Point TiMidity++ at the soundfont actually installed on the target.
+# The timidity package ships /etc/timidity/timidity.cfg with an unconditional
+# "source /etc/timidity/fluidr3_gm.cfg" line, but fluid-soundfont-gm is only a
+# Recommends and --no-install-recommends does not install it.  The installed
+# timgm6mb-soundfont (pulled in by libfluidsynth3) provides the alternatives
+# symlink /usr/share/sounds/sf2/default-GM.sf2, which TiMidity can use directly.
+configure_timidity_soundfont() {
+    local cfg="$TARGET/etc/timidity/timidity.cfg"
+    local sf="soundfont /usr/share/sounds/sf2/default-GM.sf2"
+    local tmp
+
+    if [ ! -f "$cfg" ]; then
+        log "timidity config $cfg not present; skipping soundfont configuration"
+        return 0
+    fi
+
+    if grep -qxF "$sf" "$cfg" \
+        && ! grep -Eq '^[[:space:]]*source[[:space:]]+/etc/timidity/fluidr3_gm\.cfg([[:space:]]|$)' "$cfg"; then
+        log "TiMidity already configured with $sf"
+    else
+        tmp="$(mktemp "${cfg}.tmp.XXXXXX")" || { fail "Could not create temporary timidity config"; return 1; }
+        if ! awk -v sf="$sf" '
+            /^[[:space:]]*source[[:space:]]+\/etc\/timidity\/fluidr3_gm\.cfg([[:space:]]|$)/ {
+                if (!replaced) { print sf; replaced = 1 }
+                next
+            }
+            $0 == sf { seen = 1 }
+            { print }
+            END { if (!replaced && !seen) print sf }
+        ' "$cfg" > "$tmp"; then
+            rm -f "$tmp"
+            fail "Could not rewrite $cfg for TiMidity soundfont"
+            return 1
+        fi
+        chmod --reference="$cfg" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
+        chown --reference="$cfg" "$tmp" 2>/dev/null || chown root:root "$tmp" || true
+        mv -f "$tmp" "$cfg" || { rm -f "$tmp"; fail "Could not replace $cfg"; return 1; }
+        log "Configured $cfg with: $sf"
+    fi
+
+    if ! grep -qxF "$sf" "$cfg"; then
+        fail "$cfg does not contain expected TiMidity soundfont line: $sf"
+        return 1
+    fi
+    if chroot "$TARGET" test -e /usr/share/sounds/sf2/default-GM.sf2; then
+        log "PASS: TiMidity soundfont target /usr/share/sounds/sf2/default-GM.sf2 exists"
+    else
+        log "WARNING: /usr/share/sounds/sf2/default-GM.sf2 is missing in target; TiMidity playback may stay silent"
+    fi
     return 0
 }
 
@@ -2850,6 +2902,87 @@ install_calibre() {
 }
 
 # ---------------------------------------------------------------------------
+# OpenRocket (official Linux installer payload unpacked at build time)
+# ---------------------------------------------------------------------------
+install_openrocket() {
+    local archive icon_src
+
+    archive="$(find "$DATA_MNT/apps/openrocket" -maxdepth 2 -type f \( -name '*.tar.gz' -o -name '*.tgz' \) 2>/dev/null | sort | head -n 1)"
+    if [ -z "$archive" ]; then
+        fail "OpenRocket tarball not found in MINT_DATA/apps/openrocket"
+        return 1
+    fi
+    log "OpenRocket archive: $archive"
+
+    mkdir -p "$TARGET/opt/openrocket" "$TARGET/usr/local/bin" \
+        "$TARGET/usr/share/applications" "$TARGET/usr/share/icons/hicolor/256x256/apps" \
+        || { fail "Could not create OpenRocket install directories"; return 1; }
+    run_cmd tar -xzf "$archive" -C "$TARGET/opt/openrocket" \
+        || { fail "Could not extract OpenRocket tarball"; return 1; }
+
+    if [ ! -f "$TARGET/opt/openrocket/OpenRocket" ] \
+        || [ ! -f "$TARGET/opt/openrocket/jre/bin/java" ] \
+        || [ -z "$(find "$TARGET/opt/openrocket/jar" -maxdepth 1 -type f -name 'OpenRocket-*.jar' -print -quit 2>/dev/null)" ]; then
+        fail "OpenRocket tarball is incomplete under /opt/openrocket"
+        return 1
+    fi
+    chmod 0755 "$TARGET/opt/openrocket/OpenRocket" \
+        || { fail "Could not chmod OpenRocket launcher"; return 1; }
+    if ! run_cmd chown -R root:root "$TARGET/opt/openrocket"; then
+        fail "Could not chown /opt/openrocket to root:root"
+        return 1
+    fi
+
+    cat > "$TARGET/usr/local/bin/openrocket" <<'OPENROCKET_WRAPPER' || { fail "Could not write /usr/local/bin/openrocket wrapper"; return 1; }
+#!/bin/sh
+APP=/opt/openrocket/OpenRocket
+if [ ! -x "$APP" ]; then
+    echo "OpenRocket not found at $APP" >&2
+    exit 1
+fi
+exec "$APP" "$@"
+OPENROCKET_WRAPPER
+    chmod 0755 "$TARGET/usr/local/bin/openrocket" || { fail "Could not chmod openrocket wrapper"; return 1; }
+    chown root:root "$TARGET/usr/local/bin/openrocket" 2>/dev/null || true
+
+    cat > "$TARGET/usr/share/applications/openrocket.desktop" <<'OPENROCKET_DESKTOP' || { fail "Could not write openrocket.desktop"; return 1; }
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=OpenRocket
+GenericName=Model Rocket Simulator
+Comment=Design and simulate model rockets
+Exec=/usr/local/bin/openrocket %F
+TryExec=/usr/local/bin/openrocket
+Icon=openrocket
+Terminal=false
+Categories=Education;Science;Engineering;
+MimeType=application/x-openrocket;
+StartupNotify=true
+OPENROCKET_DESKTOP
+    chmod 0644 "$TARGET/usr/share/applications/openrocket.desktop" 2>/dev/null || true
+
+    icon_src="$TARGET/opt/openrocket/.install4j/OpenRocket.png"
+    if [ -f "$icon_src" ]; then
+        cp -f "$icon_src" "$TARGET/usr/share/icons/hicolor/256x256/apps/openrocket.png" >>"$LOG" 2>&1 \
+            || { fail "Could not install OpenRocket icon"; return 1; }
+        chmod 0644 "$TARGET/usr/share/icons/hicolor/256x256/apps/openrocket.png" 2>/dev/null || true
+    else
+        log "WARNING: OpenRocket icon .install4j/OpenRocket.png missing from payload"
+    fi
+
+    if [ ! -x "$TARGET/usr/local/bin/openrocket" ] \
+        || [ ! -x "$TARGET/opt/openrocket/OpenRocket" ] \
+        || [ ! -x "$TARGET/opt/openrocket/jre/bin/java" ] \
+        || [ ! -f "$TARGET/usr/share/applications/openrocket.desktop" ]; then
+        fail "OpenRocket installation verification failed under /opt/openrocket"
+        return 1
+    fi
+    log "OpenRocket installed at /opt/openrocket with launcher, bundled JRE and desktop entry"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Driver check helper + PPA configuration
 # ---------------------------------------------------------------------------
 install_driver_check() {
@@ -2861,6 +2994,53 @@ install_driver_check() {
     mkdir -p "$TARGET/usr/local/bin" || { fail "Could not create /usr/local/bin in target"; return 1; }
     run_cmd install -m 0755 "$src" "$TARGET/usr/local/bin/mint-driver-check.sh" || { fail "Could not install mint-driver-check.sh"; return 1; }
     log "Installed /usr/local/bin/mint-driver-check.sh"
+    return 0
+}
+
+install_man_pages() {
+    local src_dir="$SCRIPT_DIR/man"
+    local page dir dest tmp src
+    local pages=(mint-driver-check.1 mint-user-limit.1 mint-first-steps.1 mint-autoinstall.7 verdad.1 freecad.1 prusa-slicer.1 calibre.1 openrocket.1 comaps.1)
+
+    if [ ! -d "$src_dir" ]; then
+        log "WARNING: $src_dir not present in ISO; skipping helper man page installation"
+        return 0
+    fi
+    mkdir -p "$TARGET/usr/share/man/man1" "$TARGET/usr/share/man/man7" \
+        || { fail "Could not create target man page directories"; return 1; }
+    for page in "${pages[@]}"; do
+        src="$src_dir/$page"
+        if [ ! -f "$src" ]; then
+            fail "Helper man page missing from ISO: $src"
+            return 1
+        fi
+        case "$page" in
+            *.1) dir="$TARGET/usr/share/man/man1" ;;
+            *.7) dir="$TARGET/usr/share/man/man7" ;;
+            *) fail "Unsupported man page section for $page"; return 1 ;;
+        esac
+        dest="$dir/$page.gz"
+        tmp="$dest.tmp.$$"
+        if ! gzip -9nc "$src" > "$tmp"; then
+            rm -f "$tmp"
+            fail "Could not compress helper man page $page"
+            return 1
+        fi
+        chmod 0644 "$tmp" || true
+        chown root:root "$tmp" 2>/dev/null || true
+        mv -f "$tmp" "$dest" || { rm -f "$tmp"; fail "Could not install helper man page $dest"; return 1; }
+    done
+    for page in "${pages[@]}"; do
+        case "$page" in
+            *.1) dest="$TARGET/usr/share/man/man1/$page.gz" ;;
+            *.7) dest="$TARGET/usr/share/man/man7/$page.gz" ;;
+        esac
+        if [ ! -s "$dest" ] || ! gzip -t "$dest" 2>/dev/null; then
+            fail "Helper man page verification failed: $dest"
+            return 1
+        fi
+    done
+    log "Installed target man pages under /usr/share/man (helpers and application launchers)"
     return 0
 }
 
@@ -3136,6 +3316,7 @@ attempt() {
 
     progress_phase "Installing packages"
     apt_local_stage || return 1
+    configure_timidity_soundfont || return 1
     enable_dictd_service || return 1
     configure_recoll_defaults || return 1
     enable_timekpr_service || return 1
@@ -3145,8 +3326,10 @@ attempt() {
     install_freecad || return 1
     install_prusaslicer || return 1
     install_calibre || return 1
+    install_openrocket || return 1
     install_comaps || return 1
     install_driver_check || return 1
+    install_man_pages || return 1
     install_ppa_config || return 1
 
     # Retain the deployed artifact on the target disk once packages (including
@@ -3194,8 +3377,8 @@ failure_guidance() {
         *MINT_DATA*not\ found*|*MINT_DATA*partition*|*MINT_DATA*missing*|*MINT_DATA*ISO*|*MINT_DATA*/debs*|*"Could not mount"*|*"Could not create MINT_DATA"*)
             printf '%s' "The install USB stick (MINT_DATA partition) could not be read. Make sure the stick is firmly inserted in the same port, then Retry. If it still fails, Stop and inspect the stick."
             ;;
-        *AppImage*not\ found*|*Calibre*tarball*|*not\ found\ in\ MINT_DATA/apps*|*Calibre*postinstall*)
-            printf '%s' "A required application payload is missing or broken on the USB stick (MINT_DATA/apps). Check that apps/verdad, apps/freecad, apps/prusaslicer and apps/calibre are present, or rebuild the payload."
+        *AppImage*not\ found*|*Calibre*tarball*|*OpenRocket*tarball*|*not\ found\ in\ MINT_DATA/apps*|*Calibre*postinstall*)
+            printf '%s' "A required application payload is missing or broken on the USB stick (MINT_DATA/apps). Check that apps/verdad, apps/freecad, apps/prusaslicer, apps/calibre and apps/openrocket are present, or rebuild the payload."
             ;;
         *quota*|*setquota*|*quotacheck*|*quotaon*|*repquota*|*usrquota*)
             printf '%s' "Setting up the restricted learner's storage quota failed. Check that the target disk has free space and supports ext4 quotas. Open a console with Ctrl+Alt+F2 for details, then Retry."

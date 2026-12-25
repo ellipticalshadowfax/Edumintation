@@ -12,7 +12,7 @@
 #
 # PREFLIGHT: before any write the script verifies the payload repo index
 # (debs/Packages.gz), required app payloads (verdad/freecad/prusaslicer
-# AppImages, calibre tarball), the ISO (/preseed/provision.sh and autoinstall
+# AppImages, calibre and openrocket tarballs), the ISO (/preseed/provision.sh and autoinstall
 # boot entry via xorriso), and warns if preseed files or config/packages.list
 # are newer than the ISO/payload index it is about to write.
 #
@@ -438,6 +438,10 @@ verify_payload_tree() {
     if [ ! -d "$root/apps/calibre" ] \
         || [ -z "$(find -L "$root/apps/calibre" -maxdepth 2 -type f \( -iname '*.txz' -o -iname '*.tar.xz' -o -iname '*.tar.gz' -o -iname '*.tgz' -o -iname '*.tar.bz2' -o -iname '*.tar' \) -print -quit 2>/dev/null)" ]; then
         die "$context: required app payload missing expected files: $root/apps/calibre tarball (*.txz, *.tar.xz, *.tar.gz, *.tgz, *.tar.bz2, *.tar; run scripts/refresh-payload.sh)"
+    fi
+    if [ ! -d "$root/apps/openrocket" ] \
+        || [ -z "$(find -L "$root/apps/openrocket" -maxdepth 2 -type f \( -iname '*.tar.gz' -o -iname '*.tgz' \) -print -quit 2>/dev/null)" ]; then
+        die "$context: required app payload missing expected files: $root/apps/openrocket tarball (*.tar.gz, *.tgz; run scripts/refresh-payload.sh)"
     fi
 }
 

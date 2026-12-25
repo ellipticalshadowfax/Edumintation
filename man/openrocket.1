@@ -1,0 +1,55 @@
+.TH OPENROCKET 1 "2026-12-24" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+openrocket \- model rocket simulator with bundled Java runtime
+.SH SYNOPSIS
+.B openrocket
+.RI [ arguments ]
+.SH DESCRIPTION
+.B openrocket
+is the launcher installed by Edumintation provisioning at
+.IR /usr/local/bin/openrocket .
+It executes
+.I /opt/openrocket/OpenRocket
+with the supplied arguments; the desktop entry passes opened files with
+.BR %F .
+The launcher starts OpenRocket 24.12 using the Java 17 runtime and install4j
+launcher jars bundled under
+.IR /opt/openrocket/ ,
+so no system Java package is required.
+.SH FILES
+.TP
+.I /opt/openrocket/OpenRocket
+Upstream install4j launch script.
+.TP
+.I /opt/openrocket/jar/OpenRocket\-24.12.jar
+OpenRocket application classes and resources.
+.TP
+.I /opt/openrocket/jre/
+Bundled OpenJDK 17 runtime, including
+.IR bin/java .
+.TP
+.I /usr/local/bin/openrocket
+Wrapper script that checks the launcher exists and
+.BR exec s
+it.
+.TP
+.I /usr/share/applications/openrocket.desktop
+Desktop entry with the 256\(mu256 icon installed under
+.I /usr/share/icons/hicolor/256x256/apps/openrocket.png
+and MIME type
+.BR application/x\-openrocket .
+.SH NOTES
+OpenRocket reads per\-user preferences from the user's home directory and
+writes cache data under
+.IR ~/.cache/install4j .
+The upstream application archive is unpacked at build time by
+.BR refresh\-payload (1);
+installation requires only the offline payload tarball.
+.SH SEE ALSO
+.BR refresh\-payload (1),
+.BR mint-autoinstall (7),
+.BR edumintation (1),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

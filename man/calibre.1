@@ -1,0 +1,63 @@
+.TH CALIBRE 1 "2026-12-24" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+calibre \- launch the Calibre ebook manager from the offline tarball
+.SH SYNOPSIS
+.B calibre
+.RI [ arguments ]
+.br
+.BR ebook\-convert ,
+.BR ebook\-viewer ,
+.BR ebook\-edit ,
+.BR calibredb ,
+.BR calibre\-server ,
+.B calibre\-debug
+.RI [ arguments ]
+.SH DESCRIPTION
+.B calibre
+is installed by Edumintation provisioning from the official Calibre Linux
+x86_64 tarball into
+.IR /opt/calibre .
+Provisioning runs
+.B calibre_postinstall
+inside the target and exposes
+.IR calibre ,
+.IR ebook\-convert ,
+.IR ebook\-viewer ,
+.IR ebook\-edit ,
+.IR calibredb ,
+.IR calibre\-server ,
+and
+.IR calibre\-debug
+as symlinks under
+.IR /usr/local/bin/ .
+.B ebook\-convert \-\-help
+and the other command\-line tools accept Calibre's normal options and process
+input files non\-interactively.
+.SH FILES
+.TP
+.I /opt/calibre/
+Extracted Calibre application tree, including its bundled Python runtime and
+libraries.
+.TP
+.I /usr/local/bin/calibre
+Symlink to
+.IR /opt/calibre/calibre ;
+similarly for the companion commands listed above.
+.TP
+.I ~/Calibre Library
+Default user library location, created the first time Calibre runs for an
+account.
+.SH NOTES
+Calibre is installed from a self\-contained offline tarball; no network access
+is required at runtime. Use
+.B ebook\-convert \-\-help
+or
+.B calibre \-\-help
+for the full option list.
+.SH SEE ALSO
+.BR mint-autoinstall (7),
+.BR edumintation (1),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

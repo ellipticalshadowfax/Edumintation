@@ -1,0 +1,124 @@
+.TH MINT-USER-LIMIT 1 "2026-12-24" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+mint\-user\-limit \- show and change the restricted learner's ext4 storage limit
+.SH SYNOPSIS
+.B mint\-user\-limit
+.RB [ \-\-set
+.IR GB ]
+.br
+.B mint\-user\-limit\-apply
+.RB [ \-\-set
+.IR GB " | " \-\-usage ]
+.SH DESCRIPTION
+.B mint\-user\-limit
+reads
+.I /etc/mint\-user\-limit.conf
+.RB ( USER= ,
+.IR LIMIT_GB= )
+and, when run without arguments, opens a zenity dialog showing the restricted
+learner's current ext4 quota usage and limit on
+.I /
+and allowing the admin to choose a new limit in whole GB.
+.B mint\-user\-limit
+is installed at
+.IR /usr/local/bin/mint\-user\-limit
+and is launched by the admin-only
+.B Set User Storage Limit
+desktop entry.
+.B mint\-user\-limit\-apply
+is the root helper at
+.IR /usr/local/bin/mint\-user\-limit\-apply .
+It validates the configured user (normal login account, not a member of the
+.B sudo
+group), checks free space, applies the quota with
+.BR setquota (8),
+and updates
+.I /etc/mint\-user\-limit.conf
+atomically. The polkit rule
+.I /etc/polkit\-1/rules.d/60\-mint\-user\-limit.rules
+allows members of
+.B sudo
+to run both commands through
+.BR pkexec (1).
+.PP
+The limit applies only to the root ext4 filesystem and the restricted
+learner's uid; it does not limit tmpfs/RAM or root-owned system growth. A
+reserve of 1 GiB is kept free for the admin account, so the maximum accepted
+limit is current usage plus current free space minus 1 GiB.
+.SH OPTIONS
+.TP
+.BI \-\-set " GB"
+Set the restricted learner's block and inode quota to
+.I GB
+whole gigabytes and write the new value to
+.IR /etc/mint\-user\-limit.conf .
+Requires the target user to be configured in that file. The GUI invocation
+runs this operation through
+.B pkexec
+unless already root; from a console use
+.BR "sudo /usr/local/bin/mint\-user\-limit \-\-set N" .
+.TP
+.B \-\-usage
+.RB ( mint\-user\-limit\-apply " only)"
+Print the configured user's used blocks in KiB for the GUI; requires root.
+.SH FILES
+.TP
+.I /etc/mint\-user\-limit\.conf
+Configured target user and current limit:
+.B USER=
+and
+.BR LIMIT_GB= .
+.TP
+.I /usr/local/bin/mint\-user\-limit
+Admin GUI/CLI wrapper.
+.TP
+.I /usr/local/bin/mint\-user\-limit\-apply
+Root helper that validates and applies the quota.
+.TP
+.I /usr/share/applications/mint\-user\-limit\.desktop
+Admin menu launcher for
+.BR mint\-user\-limit .
+.TP
+.I /etc/polkit\-1/rules.d/60\-mint\-user\-limit\.rules
+Polkit rule permitting privileged execution by
+.B sudo
+group members.
+.SH SAFETY
+Changes are rejected for configured users missing from
+.IR /etc/passwd ,
+users in the
+.B sudo
+group, non-positive or non-integer GB values, values exceeding the
+current-usage-plus-free-space-minus-1-GiB cap, and when free space cannot be
+read. The helper backs up the config and restores it if
+.B setquota
+fails. Running other users' quota queries requires root; the GUI asks through
+.BR pkexec .
+.SH EXAMPLES
+Open the GUI as the logged-in admin:
+.PP
+.nf
+mint-user-limit
+.fi
+.PP
+Set the limit to 50 GB from a console:
+.PP
+.nf
+sudo /usr/local/bin/mint-user-limit --set 50
+.fi
+.PP
+Query current usage through the root helper:
+.PP
+.nf
+sudo /usr/local/bin/mint-user-limit-apply --usage
+.fi
+.SH SEE ALSO
+.BR quota (1),
+.BR setquota (8),
+.BR repquota (8),
+.BR mint\-autoinstall (7),
+.BR edumintation (1),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

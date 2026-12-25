@@ -1,0 +1,74 @@
+.TH MINT-FIRST-STEPS 1 "2026-12-24" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+mint\-first\-steps \- open the Edumintation admin first\-boot checklist
+.SH SYNOPSIS
+.B mint\-first\-steps
+.RI [ FILE ]
+.br
+.B mint\-first\-steps
+.B \-\-help
+.SH DESCRIPTION
+.B mint\-first\-steps
+is the small helper behind the admin desktop launcher
+.IR "First Steps" .
+It opens the given file (default
+.IR "$HOME/README\-first\-boot.txt" )
+in a zenity text window when zenity and a graphical display are available,
+otherwise with
+.BR xdg\-open (1),
+and falls back to printing the file path to standard error if neither can be
+used. It is installed at
+.IR /usr/local/bin/mint\-first\-steps
+by provisioning.
+.PP
+The desktop launcher passes
+.IR /home/<admin>/README\-first\-boot.txt
+explicitly; the checklist summarizes the two accounts, the shared folder,
+the restricted learner's storage limit, Timekpr\-nExT parental controls and the
+network-driver helper.
+.SH OPTIONS
+.TP
+.BI FILE
+Path of the checklist file to open (default
+.IR "$HOME/README\-first\-boot.txt" ).
+.TP
+.BR \-h ", " \-\-help
+Show a short usage message and exit.
+.SH FILES
+.TP
+.I /usr/local/bin/mint\-first\-steps
+Installed helper script.
+.TP
+.I /home/<admin>/README\-first\-boot\.txt
+First\-boot checklist written by provisioning.
+.TP
+.I /home/<admin>/Desktop/First Steps\.desktop
+Desktop launcher that invokes the helper with the checklist path.
+.SH EXIT STATUS
+.TP
+.B 0
+The checklist was opened or its help text was shown.
+.TP
+.B 1
+The checklist file could not be read or opened.
+.SH EXAMPLES
+Open the default checklist:
+.PP
+.nf
+/usr/local/bin/mint-first-steps
+.fi
+.PP
+Open a specific checklist copy:
+.PP
+.nf
+/usr/local/bin/mint-first-steps /home/admin/README-first-boot.txt
+.fi
+.SH SEE ALSO
+.BR mint\-autoinstall (7),
+.BR mint\-user\-limit (1),
+.BR mint\-driver\-check (1),
+.BR edumintation (1),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

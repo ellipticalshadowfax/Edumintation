@@ -54,8 +54,10 @@ sections below), `docs/SETUP.md` (full build, payload, staging, VM test),
 
 A new `staging/apps/<name>/` or `payload/apps/<name>/` directory is **not**
 auto-installed: provisioning only installs apps that have an explicit
-`install_*()` function (`verdad`, `freecad`, `prusaslicer`, `calibre`;
-`comaps` has its own path). Add a function and wire it into the install flow.
+`install_*()` function (`verdad`, `freecad`, `prusaslicer`, `calibre`,
+`openrocket`; `comaps` has its own path). Add a function and wire it into the
+install flow and the required-app checks in `write-usb.sh`/`preinstall.sh`/
+`edumintation.sh` (OpenRocket is required; CoMaps optional).
 
 ## Gotchas
 

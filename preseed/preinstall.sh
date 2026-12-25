@@ -686,6 +686,12 @@ preflight_mint_data() {
         return 1
     fi
     log "MINT_DATA preflight: apps/calibre present ($calibre_file)"
+    if ! openrocket_file="$(payload_has_file "$mnt/apps/openrocket" \
+            '*.tar.gz' '*/*.tar.gz' '*.tgz' '*/*.tgz' || true)" || [ -z "$openrocket_file" ]; then
+        preflight_fail "Required application payload missing: no non-empty OpenRocket tarball (*.tar.gz, *.tgz) found under MINT_DATA/apps/openrocket/."
+        return 1
+    fi
+    log "MINT_DATA preflight: apps/openrocket present ($openrocket_file)"
 
     if ! iso_file="$(payload_has_file "$mnt/ISO" '*.iso' || true)" || [ -z "$iso_file" ]; then
         preflight_fail "MINT_DATA/ISO/ contains no non-empty *.iso file: offline provisioning cannot retain the installer ISO for cloning (rewrite the stick with scripts/write-usb.sh)."
@@ -1050,15 +1056,39 @@ valid_hostname() {
     return 0
 }
 
+# Names rejected by Mint's user-setup reserved-usernames list, plus the
+# extra systemd/live-session accounts that can appear on a live ISO.  Keep in
+# sync with /usr/lib/user-setup/reserved-usernames on the target (Ubuntu
+# user-setup package); otherwise Mint's user-setup page re-prompts after
+# this form accepts the name.
+is_reserved_username() {
+    case "$1" in
+        # base-passwd static users
+        root|daemon|bin|sys|sync|games|man|lp|mail|news|uucp|proxy|www-data|backup|list|irc|gnats|nobody)
+            return 0 ;;
+        # base-passwd static groups (also reserved as usernames)
+        adm|tty|disk|kmem|dialout|fax|voice|cdrom|floppy|tape|sudo|audio|dip|operator|src|shadow|utmp|video|sasl|plugdev|staff|users|nogroup)
+            return 0 ;;
+        # base-passwd README reserved names + Ubuntu admin group
+        netplan|ftn|mysql|tac-plus|alias|qmail|qmaild|qmails|qmailr|qmailq|qmaill|qmailp|asterisk|vpopmail|vchkpw|slurm|hacluster|haclient|grsec-tpe|grsec-sock-all|grsec-sock-clt|grsec-sock-srv|grsec-proc|ceph|opensrf|libvirt-qemu|admin)
+            return 0 ;;
+        # miscellaneous system users/groups created by common packages
+        Debian-exim|bind|crontab|cupsys|dcc|dhcp|dictd|dnsmasq|dovecot|fetchmail|firebird|ftp|fuse|gdm|haldaemon|hplilp|identd|input|jwhois|klog|kvm|lpadmin|maas|messagebus|mythtv|netdev|powerdev|radvd|render|saned|sbuild|scanner|sgx|slocate|ssh|sshd|ssl-cert|sslwrap|statd|syslog|telnetd|tftpd)
+            return 0 ;;
+        # systemd/live-session accounts present on the installer ISO
+        systemd-network|systemd-timesync|systemd-resolve|systemd-coredump|_apt)
+            return 0 ;;
+    esac
+    return 1
+}
+
 valid_username() {
     local u="$1"
     [ "${#u}" -ge 1 ] && [ "${#u}" -le 32 ] || return 1
     [[ "$u" =~ ^[a-z][-a-z0-9_]*$ ]] || return 1
-    case "$u" in
-        root|daemon|bin|sys|sync|games|man|lp|mail|news|uucp|proxy|www-data|backup|list|irc|gnats|nobody|systemd-network|systemd-timesync|systemd-resolve|systemd-coredump|messagebus|sshd|_apt)
-            return 1
-            ;;
-    esac
+    if is_reserved_username "$u"; then
+        return 1
+    fi
     if command -v getent >/dev/null 2>&1 && getent passwd "$u" >/dev/null 2>&1; then
         return 1
     fi

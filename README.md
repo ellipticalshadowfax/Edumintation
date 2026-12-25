@@ -20,8 +20,8 @@ A finished machine has:
 
 - **Two accounts** — an admin/parent account with full `sudo` and a private (`0700`) home that the learner cannot read, and a restricted learner account with no admin rights.
 - **A read-only shared folder** at `/srv/shared`, populated from `MINT_DATA/shared/`, so the learner can read course material but not change it.
-- **A retained deployment** at `/var/lib/edumintation/` (ISO, base payload, replicator tools, installed package baseline and checksum fingerprint, ~5.8 GB / ~5.4 GiB), so the machine can clone its setup onto a new USB stick offline.
-- **An educational software set** — GCompris, TuxMath, KBruch, Stellarium, Kalzium, Step, Krita, Solfege, Klavaro, Dia, dictionaries, LibreOffice, FreeCAD, SolidCraft, PrusaSlicer, Calibre and more.
+- **A retained deployment** at `/var/lib/edumintation/` (ISO, base payload, replicator tools, installed package baseline and checksum fingerprint, ~6.4 GB / ~6.0 GiB), so the machine can clone its setup onto a new USB stick offline.
+- **An educational software set** — GCompris, TuxMath, KBruch, Stellarium, Kalzium, Step, Krita, Solfege, Klavaro, Dia, dictionaries, LibreOffice, FreeCAD, SolidCraft, PrusaSlicer, OpenRocket, Calibre and more.
 - **Parental controls** via Timekpr-nExT, configured from the admin account.
 - **A per-user storage limit** on the learner account, enforced with an ext4 quota and adjustable from the admin account through a GUI tool launched via `pkexec`.
 - **First-boot guidance** — admin desktop **First Steps** (`~/README-first-boot.txt`), `~/edumintation-setup-report.txt`, `~/first-boot-warnings.txt`, and learner `~/README-welcome.txt`.
@@ -52,9 +52,9 @@ Full build, operations and recovery reference: [`docs/SETUP.md`](docs/SETUP.md).
 
 - **Internet on the build host** — only `scripts/refresh-payload.sh` needs it (to download FreeCAD, PrusaSlicer 2.8.1, Calibre, Verdad deps and the APT dependency closure). ISO build, USB write, installation and replication are fully offline.
 
-- **Disk space** — allow ~9 GB+ free on the build host for the stock ISO (~3.1 GB), the remastered ISO (~3.1 GB / ~2.9 GiB) and the payload (~2.7 GB / ~2.5 GiB); the three total ~8.9 GB (~8.3 GiB) with the default payload. Replacing an existing output ISO peaks at ~12 GB free because `build-iso.sh` writes a sibling temporary ISO first. Each installed machine reserves ~5.8 GB (~5.4 GiB) at `/var/lib/edumintation/`.
+- **Disk space** — allow ~10 GB+ free on the build host for the stock ISO (~3.1 GB), the remastered ISO (~3.1 GB / ~2.9 GiB) and the payload (~3.3 GB / ~3.1 GiB); the three total ~9.5 GB (~8.8 GiB) with the current default payload. Replacing an existing output ISO peaks at ~12.6 GB free because `build-iso.sh` writes a sibling temporary ISO first. Each installed machine reserves ~6.4 GB (~6.0 GiB) at `/var/lib/edumintation/`.
 
-- **USB stick** — **16 GB recommended.** `write-usb.sh` computes the minimum from the current payload (ISO partitions ~2.9 GiB + payload ~2.5 GiB + ISO copy ~2.9 GiB + 128 MiB margin ≈ 9.0 GB / ~8.4 GiB) and refuses smaller devices.
+- **USB stick** — **16 GB recommended.** `write-usb.sh` computes the minimum from the current payload (ISO partitions ~2.9 GiB + payload ~3.1 GiB + ISO copy ~2.9 GiB + 128 MiB margin ≈ 9.6 GB / ~9.0 GiB) and refuses smaller devices.
 
 - **Target machine** — 64-bit PC booting UEFI or BIOS, with 16 GB+ free on the installation disk (the installer hard-refuses disks under 8 GiB, warns on 8–16 GiB and requires confirmation). **The whole selected disk is erased.**
 
@@ -134,7 +134,7 @@ sudo /var/lib/edumintation/tools/replicate-usb.sh --device /dev/sdX
 Notes:
 
 - `scripts/build-iso.sh` only rebuilds the ISO. It is required whenever anything in `preseed/` changes (the ISO carries `/preseed`), but not for app/deb/file payload changes.
-- `scripts/refresh-payload.sh` is safe to re-run; existing verified downloads are reused. `--skip-apps` writes a repo-only payload, and `--skip-files` skips `~/.sword`; provisioning requires all four app payloads (Verdad, FreeCAD, PrusaSlicer, Calibre) unless you remove them from provisioning.
+- `scripts/refresh-payload.sh` is safe to re-run; existing verified downloads are reused. `--skip-apps` writes a repo-only payload, and `--skip-files` skips `~/.sword`; provisioning requires all five app payloads (Verdad, FreeCAD, PrusaSlicer, Calibre, OpenRocket) unless you remove them from provisioning.
 - `scripts/edumintation.sh status` and `scripts/edumintation.sh doctor` show the current build state and a `[OK]/[WARN]/[FAIL]` preflight without running anything; `doctor` exits 0 only when there are no failures.
 - If `write-usb.sh` is refused, see [Troubleshooting](#troubleshooting) or `man -l man/write-usb.1`. With no arguments it only prints usage.
 
@@ -161,7 +161,7 @@ The two checksums must match, and `MINT_DATA` should contain:
 
 - `ISO/linuxmint-22.3-autoinstall.iso`
 - `debs/Packages.gz` and the `.deb` files
-- `apps/verdad/`, `apps/freecad/`, `apps/prusaslicer/`, `apps/calibre/` (and optional `apps/comaps/`)
+- `apps/verdad/`, `apps/freecad/`, `apps/prusaslicer/`, `apps/calibre/`, `apps/openrocket/` (and optional `apps/comaps/`)
 - `files/` and `shared/`
 - `tools/replicate-usb.sh`, `tools/write-usb.sh`, and `tools/edumintation.sh` when present
 - optional `extra-packages.txt` and `base-updates.tsv`
@@ -172,10 +172,10 @@ The two checksums must match, and `MINT_DATA` should contain:
 
 1. Boots a remastered Linux Mint 22.3 ISO (stock squashfs, kernel and initrd untouched; only boot entries and `/preseed` are added) into Ubiquity's automatic mode.
 2. Runs a read-only `MINT_DATA` preflight before any disk is touched (payload index, required app payloads, `ISO/*.iso`), then shows a safety dialog listing internal disks with device, size, bus, model, serial/WWN and empty-vs-has-data state. The installer USB is excluded. Unknown-size and <8 GiB disks are refused; 8–16 GiB disks warn (offline provisioning/cloning need more, 16 GB+ recommended) and require explicit confirmation; the selected disk always needs an explicit erase confirmation. A non-blocking warning appears if an Ethernet/Wi-Fi adapter has no kernel driver bound.
-3. Collects machine and account details in two zenity forms — hostname, full name, admin username/password (twice), then restricted learner username/password (twice) — followed by a final review screen showing the target disk, hostname, full name and both usernames with **Start install** / **Go back**. No auto-login.
+3. Collects machine and account details in two zenity forms — hostname, full name, admin username/«redacted:secret-source» (twice), then restricted learner username/«redacted:secret-source» (twice) — followed by a final review screen showing the target disk, hostname, full name and both usernames with **Start install** / **Go back**. No auto-login. Usernames must follow Mint's rules and are rejected if reserved/system accounts (including `admin`).
 4. Partitions the selected disk (single atomic partition) and installs Mint offline using debconf answers from the preseed.
 5. Runs an offline provisioning hook from `MINT_DATA`:
-   - installs the educational/office packages from the local APT repo (plus any `base-updates.tsv` versions), removes Thunderbird (`thunderbird-locale-*` included);
+   - installs the educational/office packages from the local APT repo (plus any `base-updates.tsv` versions), points TiMidity++ at `/usr/share/sounds/sf2/default-GM.sf2`, removes Thunderbird (`thunderbird-locale-*` included);
    - creates the restricted learner account (no `sudo`), sets both homes to `0700`, populates `/srv/shared` read-only for the learner, enables an ext4 quota for the learner only, enables Timekpr-nExT, installs AppImages and user files, and leaves the Inkscape/LibreOffice PPAs configured for future online updates;
    - writes first-boot guides/reports (`~/README-first-boot.txt`, `Desktop/First Steps.desktop`, `/usr/local/bin/mint-first-steps`, `~/edumintation-setup-report.txt`, `~/first-boot-warnings.txt`, learner `~/README-welcome.txt`);
    - retains the deployment at `/var/lib/edumintation/` for cloning and logs to `/var/log/mint-autoinstall.log`.
@@ -194,7 +194,7 @@ BIOS/UEFI boot (remastered Mint 22.3 ISO, /preseed)
         ▼
   provision.sh (offline from MINT_DATA; progress phases; explicit reboot on confirm)
         ├── debs/      local APT repo → educational + office packages, base-updates.tsv, Thunderbird removal
-        ├── apps/      Verdad, FreeCAD, PrusaSlicer, Calibre; optional comaps/
+        ├── apps/      Verdad, FreeCAD, PrusaSlicer, Calibre, OpenRocket; optional comaps/
         ├── files/     mirrored into the admin user's home (a .sword tree becomes shared)
         ├── shared/    copied to /srv/shared (read-only for restricted learner)
         ├── first-boot guides, Desktop/First Steps.desktop, setup report + warnings
@@ -211,7 +211,7 @@ Provisioning details, validation rules and recovery behavior: [`docs/SETUP.md`](
 /dev/sdX3  FAT32    MINT_DATA (rest of stick; usually sdX3, else first free slot)
   ISO/<name>.iso      plain copy of the written installer ISO (~3.1 GB)
   debs/               local APT repository (.deb + Packages.gz)
-  apps/               verdad, freecad, prusaslicer, calibre; optional comaps/ (built separately)
+  apps/               verdad, freecad, prusaslicer, calibre, openrocket; optional comaps/ (built separately)
   files/              mirrored into the admin user's home
   shared/             copied to /srv/shared (read-only for the restricted learner)
   tools/replicate-usb.sh  setup replicator, run on an installed machine
@@ -232,6 +232,7 @@ The `MINT_DATA` partition slot is chosen as the first free partition slot in the
 | `staging/debs/` (`payload/debs/`) | `debs/` + `extra-packages.txt` | local APT repository used during provisioning; a locally built `comaps` `.deb` can supply `/usr/bin/CoMaps` |
 | `staging/apps/<app>/` (`payload/apps/<app>/`) | `apps/<app>/` | `/opt/<app>` (only for apps provisioning installs) |
 | Verdad AppImage: `VERDAD_APPIMAGE` env (outside the payload destination), `assets/verdad-*-Linux-x86_64.AppImage`, or `staging/appimage/verdad/verdad-*-Linux-x86_64.AppImage` | `apps/verdad/` (staged by `refresh-payload.sh`) | `/opt/verdad/verdad.AppImage`, `/usr/local/bin/verdad` wrapper, `/usr/share/applications/verdad.desktop`, icon (`/usr/share/icons/hicolor/...` or `apps/verdad/verdad.png`) |
+| OpenRocket Linux bundle: fetched by `refresh-payload.sh` from the pinned official 24.12 installer | `apps/openrocket/OpenRocket-24.12-linux-x86_64.tar.gz` | `/opt/openrocket/` (launcher, jar, bundled JRE 17), `/usr/local/bin/openrocket` wrapper, `/usr/share/applications/openrocket.desktop`, 256×256 icon |
 | `staging/files/.sword/` or `staging/shared/.sword/` | `files/.sword` or `shared/.sword` | `/srv/shared/.sword`; each account's `~/.sword` symlinked to it (per-user Verdad data stays `~/.config/verdad`) |
 | `staging/apps/comaps/` | `apps/comaps/` | optional CoMaps payload: `/opt/comaps/CoMaps`, `/usr/local/bin/comaps`, desktop entry (or a `comaps` `.deb` from `staging/debs/` supplying `/usr/bin/CoMaps`) |
 | `staging/apps/comaps/maps/` (version dirs like `261213/*.mwm`, `countries.txt`) | `apps/comaps/maps/` | `/srv/shared/.comaps/` (stored once); each account's real `~/.local/share/CoMaps/` gets a writable `countries.txt` copy and a real version directory with per-file symlinks to the shared `.mwm` maps |
@@ -244,7 +245,7 @@ The `MINT_DATA` partition slot is chosen as the first free partition slot in the
 
 ## Cloning a machine (setup replicator)
 
-Every installed machine keeps the exact stick deployment it was installed from in `/var/lib/edumintation/` (~5.8 GB / ~5.4 GiB, `root:root`, `go-rwx`): the ISO (`iso/`), the base payload (`payload/`), the tools (`tools/`), the installed package baseline (`baseline-packages.tsv`), a payload file inventory (`payload/inventory.txt`) and `fingerprint.sha256`. No build host, network, or original stick is needed to clone it.
+Every installed machine keeps the exact stick deployment it was installed from in `/var/lib/edumintation/` (~6.4 GB / ~6.0 GiB, `root:root`, `go-rwx`): the ISO (`iso/`), the base payload (`payload/`), the tools (`tools/`), the installed package baseline (`baseline-packages.tsv`), a payload file inventory (`payload/inventory.txt`) and `fingerprint.sha256`. No build host, network, or original stick is needed to clone it.
 
 On machine 1, insert a blank **16 GB+** USB stick and run:
 
@@ -266,7 +267,7 @@ Provisioning details for the clone (and what is deliberately not cloned — `/et
 Package list lives in [`config/packages.list`](config/packages.list).
 
 - **From the repositories:** Inkscape (stable PPA), LibreOffice (PPA), GIMP, Klavaro, `mc`, `dict` + `dictd` + `dict-gcide`, `dict-wn` (WordNet database for `dictd`/`dict`, with synonyms), `dict-freedict-eng-spa` + `dict-freedict-spa-eng` (English↔Spanish for `dict`), GoldenDict-ng + WordNet (GUI dictionary), `wordnet` (WordNet lexical database + `wn`/`wordnet` CLI), NetworkManager OpenVPN plugin, Recoll (full-text document search), `testdisk` (recovery tools: `photorec` + `testdisk`), `solidcraft` (parametric 3D CAD, from the SolidCraft apt repository), `quota`, the educational set (`gcompris-qt`, `tuxmath`, `qalculate-gtk` + `gnuplot`, `stellarium`, `krita`, `kalzium`, `step`, `solfege`, `kbruch`, `kgeography`, `dia`), and `timekpr-next` (Timekpr-nExT) from `ppa:mjasnik/ppa`.
-- **App payloads fetched by `scripts/refresh-payload.sh`:** FreeCAD (latest stable AppImage), PrusaSlicer 2.8.1 (official AppImage), Calibre (official offline tarball), and Verdad (Linux x86_64 AppImage). FreeCAD tracks GitHub `releases/latest` and is not version-pinned, so a later refresh can fetch a newer FreeCAD; PrusaSlicer is pinned. Verdad is resolved before any APT work from `VERDAD_APPIMAGE` (a path outside the payload destination), `assets/verdad-*-Linux-x86_64.AppImage`, or `staging/appimage/verdad/verdad-*-Linux-x86_64.AppImage`; an existing `payload/apps/verdad/` is never used as a source. The source must be a non-empty valid ELF AppImage and is staged atomically into `payload/apps/verdad/` with a README recording source, version and sha256. No zip/unzip tool is needed.
+- **App payloads fetched by `scripts/refresh-payload.sh`:** FreeCAD (latest stable AppImage), PrusaSlicer 2.8.1 (official AppImage), Calibre (official offline tarball), OpenRocket 24.12 (unpacked from the official Linux installer into a relocatable tarball with its bundled JRE 17), and Verdad (Linux x86_64 AppImage). FreeCAD tracks GitHub `releases/latest` and is not version-pinned, so a later refresh can fetch a newer FreeCAD; PrusaSlicer and OpenRocket are pinned. Verdad is resolved before any APT work from `VERDAD_APPIMAGE` (a path outside the payload destination), `assets/verdad-*-Linux-x86_64.AppImage`, or `staging/appimage/verdad/verdad-*-Linux-x86_64.AppImage`; an existing `payload/apps/verdad/` is never used as a source. The source must be a non-empty valid ELF AppImage and is staged atomically into `payload/apps/verdad/` with a README recording source, version and sha256. No zip/unzip tool is needed.
 - **CoMaps (optional; not in the repositories):** build it separately and place the app payload in `staging/apps/comaps/` (or `MINT_DATA/apps/comaps/`), or stage a locally built `comaps` `.deb` in `staging/debs/`. Maps for preloading go in `staging/apps/comaps/maps/`, preserving version subdirectories such as `261213/*.mwm` with `countries.txt` beside them. Provisioning stores maps once in `/srv/shared/.comaps/` and gives each account its own writable `~/.local/share/CoMaps/` with per-file symlinks to the shared maps and a writable copy of `countries.txt`; missing executable or maps log a warning and are skipped.
 - **Thunderbird is purged** (including `thunderbird-locale-*`). Only packages provisioning knows (the list above plus `extra-packages.txt`) are installed offline; to add an app, also update the `PKGS=(...)` array in `preseed/provision.sh` (same names, same count as `config/packages.list`).
 
@@ -283,7 +284,7 @@ Package list lives in [`config/packages.list`](config/packages.list).
 | Typing | Klavaro |
 | Dictionaries | `dict`/`dictd`: `dict-gcide` (English dictionary), `dict-wn` (WordNet synonyms), `dict-freedict-eng-spa` + `dict-freedict-spa-eng` (EN↔ES); GoldenDict-ng + WordNet; `wordnet` CLI |
 | Office | LibreOffice |
-| Engineering | FreeCAD (app payload), SolidCraft (`solidcraft`), PrusaSlicer (app payload) |
+| Engineering | FreeCAD (app payload), SolidCraft (`solidcraft`), PrusaSlicer (app payload), OpenRocket (app payload) |
 | Reading | Calibre (app payload) |
 | Maps | CoMaps (optional, separately built payload) |
 
@@ -329,7 +330,7 @@ On the admin desktop, **First Steps** opens `~/README-first-boot.txt` via `/usr/
 Each script's `--help` and manual page list all options, defaults and environment variables; start there (`man -l man/<script>.1`, e.g. `man -l man/write-usb.1`). Logs: provisioning `/var/log/mint-autoinstall.log` (on the live system `/target/var/log/mint-autoinstall.log`), TUI long-action logs under `${XDG_CACHE_HOME:-$HOME/.cache}/edumintation/logs/`.
 
 - **`build-iso.sh`: stock ISO not found or a tool is missing** — save `linuxmint-22.3-cinnamon-64bit.iso` in the repo root or set `STOCK_ISO` to its path; missing-tool errors print the `apt-get install` hint. A failed rebuild leaves any previous output ISO in place (it builds to a temporary sibling and moves it only after verification).
-- **`refresh-payload.sh`: Verdad AppImage not found** — place `verdad-<version>-Linux-x86_64.AppImage` in `assets/` or `staging/appimage/verdad/`, or set `VERDAD_APPIMAGE` to the AppImage path outside the payload destination (an existing `payload/apps/verdad/` is never used as a source). No zip/unzip is needed. If run as root, set `SWORD_SRC=` explicitly because the default `~/.sword` is root's home. `--skip-apps` makes a repo-only payload; provisioning requires the four app payloads unless removed from provisioning.
+- **`refresh-payload.sh`: Verdad AppImage not found** — place `verdad-<version>-Linux-x86_64.AppImage` in `assets/` or `staging/appimage/verdad/`, or set `VERDAD_APPIMAGE` to the AppImage path outside the payload destination (an existing `payload/apps/verdad/` is never used as a source). No zip/unzip is needed. If run as root, set `SWORD_SRC=` explicitly because the default `~/.sword` is root's home. `--skip-apps` makes a repo-only payload; provisioning requires the five app payloads unless removed from provisioning.
 - **`edumintation.sh` exits with a sudo hint** — the interactive TUI (including `--no-tui`) requires root: run `sudo scripts/edumintation.sh`. `status` and `doctor` work as a normal user or root; `doctor` exits 0 when there are no `[FAIL]` lines.
 - **`sync-to-stick.sh`: staging directory not found** — on a fresh clone `staging/` is missing (gitignored): run `mkdir -p staging/{files,shared,debs,apps}` (or point `--staging`/`STAGING` at an existing tree/symlink target).
 - **`sync-to-stick.sh`: MINT_DATA not mounted or not vfat/labelled** — mount the stick by label (`udisksctl mount -b /dev/disk/by-label/MINT_DATA`) or pass `--mount PATH`. Both a real sync and `--dry-run` validate the target is vfat labelled `MINT_DATA`; `--dry-run` only prints planned changes and the `refresh-payload.sh --deb ...` command, changes nothing, and does not prompt.
@@ -349,7 +350,7 @@ Common options and environment variables are listed below. Every script also acc
 | Script | Options | Environment | Manual page |
 |---|---|---|---|
 | `scripts/edumintation.sh` | interactive menu (requires root/sudo), `--no-tui` plain numbered menu (root), `status` dashboard (user or root), `doctor` preflight (user or root; exit 0/1), `-h`/`--help` | `STOCK_ISO`, `PRESEED_DIR`, `OUT_ISO`, `PAYLOAD_DIR`/`PAYLOAD`, `STAGING`, `VERDAD_APPIMAGE`, `TMPDIR`, `CONFIG_FILE`/`EDUMINTATION_CONFIG`, `LOG_DIR`/`XDG_CACHE_HOME` | `man/edumintation.1` |
-| `scripts/build-iso.sh` | `-h`/`--help` | `STOCK_ISO`, `PRESEED_DIR`, `OUT_ISO`, `TMPDIR` | `man/build-iso.1` |
+| `scripts/build-iso.sh` | `-h`/`--help` | `STOCK_ISO`, `PRESEED_DIR`, `MAN_DIR`, `OUT_ISO`, `TMPDIR` | `man/build-iso.1` |
 | `scripts/refresh-payload.sh` | `[extra-package ...]`, `--deb PATH`, `--payload DIR`, `--skip-apps`, `--skip-files`, `--update-base`, `--iso PATH`, `-h`/`--help` | `VERDAD_APPIMAGE`, `CONFIG_FILE`, `PAYLOAD_DIR`, `SCRATCH_DIR`, `APT_STATE`, `SWORD_SRC`, `ISO` | `man/refresh-payload.1` |
 | `scripts/write-usb.sh` | `--device /dev/sdX`, `--yes`/`-y`, `--iso PATH`, `--payload DIR`, `--no-copy`, `-h`/`--help` | `ISO`, `PAYLOAD`, `PRESEED_DIR`, `EDUMINTATION_USB_LOCK_DIR` | `man/write-usb.1` |
 | `scripts/replicate-usb.sh` | `--device /dev/sdX`, `--iso PATH`, `--payload DIR`, `--deb-dir DIR`, `--deb FILE`, `--files DIR`, `--no-shared`, `--no-tui`, `--packages-file FILE`, `--all-packages`, `--yes`/`-y`, `--dry-run`, `--keep-work`, `-h`/`--help` | `TMPDIR` | `man/replicate-usb.1` |
@@ -365,7 +366,7 @@ Notes:
 
 ## Manual pages
 
-roff manual pages for the user-facing scripts and an operational overview live in `man/` (repository only; they are not copied into the ISO). From the repository root:
+roff manual pages for the user-facing scripts, installed applications and an operational overview live in `man/`. `scripts/build-iso.sh` copies the whole `man/` directory into the ISO as `/preseed/man/` and verifies it byte-for-byte; provisioning installs the helper pages (`mint-driver-check(1)`, `mint-user-limit(1)`, `mint-first-steps(1)`, `mint-autoinstall(7)`) and the application launcher pages (`verdad(1)`, `freecad(1)`, `prusa-slicer(1)`, `calibre(1)`, `openrocket(1)`, `comaps(1)`) on the installed target under `/usr/share/man`, so `man mint-user-limit`, `man openrocket` and friends work offline. The build-host script pages are not installed on the target. From the repository root:
 
 ```bash
 man -l man/edumintation.1
@@ -376,10 +377,18 @@ man -l man/write-usb.1
 man -l man/replicate-usb.1
 man -l man/test-vm.1
 man -l man/mint-driver-check.1
+man -l man/mint-user-limit.1
+man -l man/mint-first-steps.1
 man -l man/mint-autoinstall.7
+man -l man/verdad.1
+man -l man/freecad.1
+man -l man/prusa-slicer.1
+man -l man/calibre.1
+man -l man/openrocket.1
+man -l man/comaps.1
 ```
 
-`man -l` reads the file directly, so there is no installation step. Viewing requires `man-db` (the `man` command, usually installed; its formatter dependency `groff-base` is sufficient and the full `groff` package is not required). `scripts/<name>.sh --help` and `preseed/mint-driver-check.sh --help` print the same options at runtime.
+`man -l` reads the file directly, so there is no installation step to view a page from the repository. Viewing requires `man-db` (the `man` command, usually installed; its formatter dependency `groff-base` is sufficient and the full `groff` package is not required). `scripts/<name>.sh --help` and `preseed/mint-driver-check.sh --help` print the same options at runtime.
 
 ## Other distributions
 

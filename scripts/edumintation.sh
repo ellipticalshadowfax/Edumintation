@@ -62,7 +62,7 @@ LOG_DIR="${LOG_DIR:-$DEFAULT_CACHE/edumintation/logs}"
 RETAINED_DIR="/var/lib/edumintation"
 SCRATCH="${SCRATCH:-$DEFAULT_CACHE/mint-autoinstall/scratch}"
 SIZE_MARGIN=$(( 128 * 1024 * 1024 ))
-REQUIRED_APPS=(verdad freecad prusaslicer calibre)
+REQUIRED_APPS=(verdad freecad prusaslicer calibre openrocket)
 STATUS_TOOLS=(whiptail dialog xorriso python3 curl dpkg-scanpackages rsync
               sfdisk mkfs.vfat mcopy qemu-system-x86_64 qemu-img convert sudo gzip)
 

@@ -1,0 +1,39 @@
+.TH PRUSASLICER 1 "2026-12-24" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+prusa-slicer \- launch the PrusaSlicer AppImage
+.SH SYNOPSIS
+.B prusa\-slicer
+.RI [ arguments ]
+.SH DESCRIPTION
+.B prusa\-slicer
+is the launcher installed by Edumintation provisioning at
+.IR /usr/local/bin/prusa\-slicer .
+It executes
+.I /opt/prusaslicer/PrusaSlicer.AppImage
+with the supplied arguments; the desktop entry passes opened files with
+.BR %F .
+The default payload carries the pinned official PrusaSlicer 2.8.1
+newer\-distros GTK3 AppImage.
+.SH FILES
+.TP
+.I /opt/prusaslicer/PrusaSlicer.AppImage
+The PrusaSlicer application AppImage.
+.TP
+.I /usr/local/bin/prusa\-slicer
+Wrapper script that checks the AppImage is executable and
+.BR exec s
+it.
+.TP
+.I /usr/share/applications/prusaslicer.desktop
+Desktop entry and icon registration.
+.SH NOTES
+The AppImage is run directly from
+.IR /opt/prusaslicer/ ;
+PrusaSlicer stores configuration and projects in the user's normal locations.
+.SH SEE ALSO
+.BR mint-autoinstall (7),
+.BR edumintation (1),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

@@ -1,0 +1,54 @@
+.TH COMAPS 1 "2026-12-24" "Edumintation" "Mint Autoinstaller Manual"
+.SH NAME
+comaps \- offline map and navigation application
+.SH SYNOPSIS
+.B comaps
+.RI [ arguments ]
+.SH DESCRIPTION
+.B comaps
+is the optional launcher installed by Edumintation provisioning at
+.IR /usr/local/bin/comaps .
+It executes
+.I /opt/comaps/CoMaps
+with the supplied arguments; the desktop entry passes a map URI or file with
+.BR %U .
+CoMaps is optional: provisioning warns and skips it when neither an app
+executable payload in
+.I apps/comaps/
+nor a
+.B comaps
+package from the local repository is present.
+.SH FILES
+.TP
+.I /opt/comaps/
+CoMaps application files (optional payload or package).
+.TP
+.I /usr/local/bin/comaps
+Wrapper script executing
+.IR /opt/comaps/CoMaps .
+.TP
+.I /srv/shared/.comaps
+Shared maps stored once: version directories such as
+.I 261213/
+containing
+.I *.mwm
+files and a shared
+.IR countries.txt .
+.TP
+.I ~/.local/share/CoMaps
+Per\-user writable data directory. Map files are individual symlinks into
+.IR /srv/shared/.comaps ;
+each user gets a writable copy of
+.IR countries.txt .
+.SH NOTES
+Maps are never copied per user. Do not replace the per\-user version directory
+or
+.I countries.txt
+with symlinks, because CoMaps rewrites them.
+.SH SEE ALSO
+.BR mint-autoinstall (7),
+.BR edumintation (1),
+.I README.md
+and
+.I docs/SETUP.md
+in the repository root.

@@ -8,6 +8,7 @@
 # Environment overrides:
 #   STOCK_ISO     Stock Linux Mint ISO input path
 #   PRESEED_DIR   Directory of preseed files to overlay at /preseed
+#   MAN_DIR       Directory of man pages to overlay at /preseed/man (default $PROJECT_DIR/man)
 #   OUT_ISO       Output remastered ISO path
 set -euo pipefail
 
@@ -16,7 +17,9 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 STOCK_ISO="${STOCK_ISO:-$PROJECT_DIR/linuxmint-22.3-cinnamon-64bit.iso}"
 PRESEED_DIR="${PRESEED_DIR:-$PROJECT_DIR/preseed}"
+MAN_DIR="${MAN_DIR:-$PROJECT_DIR/man}"
 OUT_ISO="${OUT_ISO:-$PROJECT_DIR/out/linuxmint-22.3-autoinstall.iso}"
+TARGET_MAN_PAGES=(mint-driver-check.1 mint-user-limit.1 mint-first-steps.1 mint-autoinstall.7 verdad.1 freecad.1 prusa-slicer.1 calibre.1 openrocket.1 comaps.1)
 
 AUTO_LABEL="Automatic Linux Mint 22.3 install"
 BOOT_UUID=""
@@ -39,6 +42,8 @@ Environment overrides:
                 (current: $STOCK_ISO)
   PRESEED_DIR   Directory of preseed files to overlay at /preseed
                 (current: $PRESEED_DIR)
+  MAN_DIR       Directory of man pages to overlay at /preseed/man
+                (current: $MAN_DIR)
   OUT_ISO       Output remastered ISO path
                 (current: $OUT_ISO)
 
@@ -88,6 +93,14 @@ for required_preseed in mint.seed preinstall.sh provision.sh success.sh mint-dri
 done
 [ "$missing_preseed" -eq 0 ] \
     || die "refusing to build ISO with missing/empty mandatory preseed files in $PRESEED_DIR (required: mint.seed, preinstall.sh, provision.sh, success.sh, mint-driver-check.sh)"
+
+# Validate man pages that provisioning installs on the target.
+[ -d "$MAN_DIR" ] || die "manual page directory not found: $MAN_DIR (set MAN_DIR=/path/to/man)"
+for page in "${TARGET_MAN_PAGES[@]}"; do
+    if [ ! -s "$MAN_DIR/$page" ]; then
+        die "required man page missing or empty: $MAN_DIR/$page (needed for /preseed/man and target installation)"
+    fi
+done
 
 mkdir -p "$(dirname "$OUT_ISO")"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mint-build-iso.XXXXXX")"
@@ -230,6 +243,8 @@ info "Overlaying preseed files from $PRESEED_DIR:"
 mkdir -p "$WORK/preseed"
 (cd "$PRESEED_DIR" && find . -mindepth 1 -maxdepth 1 -exec cp -a {} "$WORK/preseed/" \;)
 map_args=(-map "$WORK/preseed" /preseed)
+info "Overlaying man pages from $MAN_DIR under /preseed/man"
+map_args+=(-map "$MAN_DIR" /preseed/man)
 
 # ---------------------------------------------------------------------------
 # 4. Build remastered ISO, replaying El Torito + isohybrid boot metadata.
@@ -303,6 +318,17 @@ while IFS= read -r rel; do
         || die "/preseed/$rel content differs in output ISO"
     info "  verified /preseed/$rel"
 done < "$PRESEED_FILE_LIST"
+
+# Verify the installed-target helper man pages made it into the ISO intact.
+mkdir -p "$WORK/verify-man"
+for page in "${TARGET_MAN_PAGES[@]}"; do
+    xorriso -indev "$OUT_TMP" -osirrox on \
+        -extract "/preseed/man/$page" "$WORK/verify-man/$page" >/dev/null 2>&1 \
+        || die "/preseed/man/$page missing from output ISO"
+    cmp -s "$MAN_DIR/$page" "$WORK/verify-man/$page" \
+        || die "/preseed/man/$page content differs in output ISO"
+    info "  verified /preseed/man/$page"
+done
 
 # Publish atomically only after every verification passed.
 mv -f -- "$OUT_TMP" "$OUT_ISO" \

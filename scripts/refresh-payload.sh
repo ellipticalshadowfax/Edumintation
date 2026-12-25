@@ -7,7 +7,8 @@
 #     payload/debs/ using a throwaway, root-less APT state on this build host.
 #   - Regenerates payload/debs/Packages.gz with dpkg-scanpackages.
 #   - Downloads the latest stable FreeCAD x86_64 AppImage, the pinned
-#     PrusaSlicer 2.8.1 official AppImage and the Calibre x86_64 tarball into
+#     PrusaSlicer 2.8.1 official AppImage, the Calibre x86_64 tarball, and the
+#     pinned OpenRocket 24.12 Linux bundle (repacked as a tar.gz) into
 #     payload/apps/, with README files recording URL/version/sha256.
 #   - Stages the Verdad AppImage (no release zip required) into
 #     payload/apps/verdad/ with a README recording file/sha256/source and
@@ -30,10 +31,10 @@
 #   --deb PATH      Add a local .deb to payload/debs and pull its missing deps.
 #                   May be given more than once.
 #   --payload DIR   Write the payload to DIR (alias for PAYLOAD_DIR=DIR).
-#   --skip-apps     Skip FreeCAD/PrusaSlicer/Calibre/Verdad downloads (APT repo
-#                   only). WARNING: provisioning requires all four app payloads
-#                   and will fail at install time unless payload/apps already
-#                   contains them.
+#   --skip-apps     Skip FreeCAD/PrusaSlicer/Calibre/Verdad/OpenRocket downloads
+#                   (APT repo only). WARNING: provisioning requires all five app
+#                   payloads and will fail at install time unless payload/apps
+#                   already contains them.
 #   --skip-files    Skip copying ~/.sword.
 #   --update-base   Download newer repo versions of the ISO base packages into
 #                   payload/debs/ and record them in payload/base-updates.tsv.
@@ -79,6 +80,10 @@ PRUSA_API="https://api.github.com/repos/prusa3d/PrusaSlicer/releases/tags/versio
 PRUSA_VERSION="2.8.1"
 PRUSA_ASSET="PrusaSlicer-2.8.1+linux-x64-newer-distros-GTK3-202409181416.AppImage"
 CALIBRE_DIST_URL="https://calibre-ebook.com/dist/linux-x86_64"
+OPENROCKET_VERSION="24.12"
+OPENROCKET_ASSET="OpenRocket-24.12-installer-Linux-x86_64.sh"
+OPENROCKET_URL="https://github.com/openrocket/openrocket/releases/download/release-24.12/OpenRocket-24.12-installer-Linux-x86_64.sh"
+OPENROCKET_TARBALL="OpenRocket-24.12-linux-x86_64.tar.gz"
 
 EXTRA_DEBS=()
 EXTRA_PKGS=()
@@ -623,7 +628,7 @@ if ((SKIP_APPS == 0)); then
   resolve_verdad_appimage
   log "Verdad AppImage source: $VERDAD_SRC_SOURCE"
 else
-  warn "--skip-apps: skipping FreeCAD/PrusaSlicer/Calibre/Verdad staging; provisioning requires those app payloads and will fail unless payload/apps already contains them"
+  warn "--skip-apps: skipping FreeCAD/PrusaSlicer/Calibre/Verdad/OpenRocket staging; provisioning requires those app payloads and will fail unless payload/apps already contains them"
 fi
 
 mkdir -p "$DEBS_DIR" "$APPS_DIR" "$FILES_DIR" "$SHARED_DIR" "$SCRATCH_DIR" "$WORK_DIR"
@@ -1437,6 +1442,141 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 8b. OpenRocket 24.12 official Linux installer (pinned, unpacked to tarball).
+# ---------------------------------------------------------------------------
+fetch_openrocket() {
+  local dir="$APPS_DIR/openrocket"
+  local dest="$dir/$OPENROCKET_TARBALL"
+  local installer="$WORK_DIR/$OPENROCKET_ASSET"
+  mkdir -p "$dir"
+  log "fetching OpenRocket $OPENROCKET_VERSION ($OPENROCKET_ASSET)"
+
+  local old_sha=""
+  local rebuild=1
+  if [[ -f "$dir/README" && -f "$dest" && ! -L "$dest" ]]; then
+    old_sha="$(sed -n 's/^SHA256:[[:space:]]*//p' "$dir/README" | head -n 1)"
+    if [[ "$old_sha" == "$(sha256_of "$dest")" \
+        && "$(grep -c "^Asset: $OPENROCKET_ASSET$" "$dir/README" || true)" == "1" \
+        && "$(grep -c "^Tarball: $OPENROCKET_TARBALL$" "$dir/README" || true)" == "1" ]]; then
+      rebuild=0
+      log "OpenRocket $OPENROCKET_VERSION already staged: $OPENROCKET_TARBALL"
+    fi
+  fi
+
+  if (( rebuild == 1 )); then
+    download_file "$OPENROCKET_URL" "$installer" "OpenRocket $OPENROCKET_VERSION"
+    local build
+    build="$(mktemp -d "$WORK_DIR/openrocket-build.XXXXXX")" \
+      || die "could not create temporary directory for OpenRocket unpack"
+    register_cleanup_path "$build"
+
+    # The official install4j installer is a shell script with an embedded app
+    # zip followed by a gzip-compressed tar holding the bundled JRE and
+    # launcher jars.  Carve those out and build one relocatable tarball.
+    python3 - "$installer" "$build" "$OPENROCKET_VERSION" <<'PY' \
+      || die "could not unpack OpenRocket installer $OPENROCKET_ASSET"
+import io, os, shutil, sys, tarfile, zipfile, zlib
+
+installer, build_dir, version = sys.argv[1:4]
+with open(installer, "rb") as fh:
+    data = fh.read()
+
+zip_start = data.find(b"PK\x03\x04")
+eocd = data.rfind(b"PK\x05\x06")
+if zip_start < 0 or eocd < 0 or eocd < zip_start:
+    raise SystemExit("embedded application zip not found")
+comment_len = int.from_bytes(data[eocd + 20:eocd + 22], "little")
+zip_end = eocd + 22 + comment_len
+zip_bytes = data[zip_start:zip_end]
+
+required = [
+    "OpenRocket",
+    "OpenRocket.vmoptions",
+    "jar/OpenRocket-%s.jar" % version,
+    ".install4j/OpenRocket.png",
+    ".install4j/s_q7tte4.png",
+]
+with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+    names = set(zf.namelist())
+    missing = [n for n in required if n not in names]
+    if missing:
+        raise SystemExit("application zip missing: " + ", ".join(missing))
+    for rel in required:
+        target = os.path.join(build_dir, rel)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with zf.open(rel) as src, open(target, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        os.chmod(target, 0o755 if rel == "OpenRocket" else 0o644)
+
+decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+tar_bytes = decomp.decompress(data[zip_end:])
+if not decomp.eof:
+    raise SystemExit("embedded installer payload gzip stream is truncated")
+with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+    members = {m.name: m for m in tf.getmembers()}
+    for name in ("jre.tar.gz", "i4jruntime.jar", "launcher47cd7162.jar"):
+        if name not in members:
+            raise SystemExit("installer payload missing: " + name)
+    for name in ("i4jruntime.jar", "launcher47cd7162.jar"):
+        out = os.path.join(build_dir, ".install4j", name)
+        with tf.extractfile(members[name]) as src, open(out, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        os.chmod(out, 0o644)
+    jre_tar = tf.extractfile(members["jre.tar.gz"]).read()
+
+jre_dir = os.path.join(build_dir, "jre")
+os.makedirs(jre_dir, exist_ok=True)
+with tarfile.open(fileobj=io.BytesIO(jre_tar), mode="r:gz") as jt:
+    root = os.path.realpath(jre_dir)
+    for m in jt.getmembers():
+        target = os.path.realpath(os.path.join(root, m.name))
+        if target != root and not target.startswith(root + os.sep):
+            raise SystemExit("unsafe path in bundled JRE archive: " + m.name)
+    jt.extractall(jre_dir)
+java = os.path.join(jre_dir, "bin", "java")
+if not os.path.isfile(java):
+    raise SystemExit("bundled JRE is missing bin/java")
+os.chmod(java, 0o755)
+PY
+
+    rm -f -- "$installer"
+    chmod 0755 "$build"
+    make_temp_beside "$dest" || die "could not create temporary file for $dest"
+    tar --owner=0 --group=0 --numeric-owner -C "$build" -czf "$TMP_PATH" . \
+      || die "could not build OpenRocket tarball $dest"
+    chmod 0644 "$TMP_PATH" 2>/dev/null || true
+    mv -f -- "$TMP_PATH" "$dest" || die "could not move OpenRocket tarball into place: $dest"
+    rm -rf -- "$build"
+  fi
+
+  local f
+  for f in "$dir"/OpenRocket-*.tar.gz; do
+    [[ -e "$f" ]] || continue
+    [[ "$(basename -- "$f")" == "$OPENROCKET_TARBALL" ]] || rm -f -- "$f"
+  done
+
+  local sha size
+  sha="$(sha256_of "$dest")"
+  size="$(stat -c %s -- "$dest")"
+  cat > "$dir/README" <<EOF
+OpenRocket $OPENROCKET_VERSION (official Linux installer bundle) — fetched by scripts/refresh-payload.sh
+Version: $OPENROCKET_VERSION
+Asset: $OPENROCKET_ASSET
+Tarball: $OPENROCKET_TARBALL
+URL: $OPENROCKET_URL
+Size: $size bytes
+SHA256: $sha
+Notes:
+  - Unpacked from the official install4j Linux installer: application launcher,
+    OpenRocket-$OPENROCKET_VERSION.jar, bundled OpenJDK 17 JRE and install4j
+    launcher jars.
+  - Provisioning extracts it to /opt/openrocket, creates the
+    /usr/local/bin/openrocket wrapper, desktop entry and hicolor icon.
+EOF
+  log "OpenRocket $OPENROCKET_VERSION staged: $OPENROCKET_TARBALL ($size bytes, sha256 $sha)"
+}
+
+# ---------------------------------------------------------------------------
 # 9. Verdad AppImage staging.
 # ---------------------------------------------------------------------------
 fetch_verdad() {
@@ -1531,6 +1671,7 @@ if ((SKIP_APPS == 0)); then
   fetch_freecad
   fetch_prusaslicer
   fetch_calibre
+  fetch_openrocket
   fetch_verdad
 else
   log "skipping app downloads (--skip-apps)"
