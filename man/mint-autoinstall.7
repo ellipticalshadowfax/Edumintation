@@ -51,7 +51,9 @@ required app payloads
 .I apps/prusaslicer
 with non\-empty AppImages and
 .I apps/calibre
-with a non\-empty tarball), and
+with a non\-empty tarball, and
+.I apps/openrocket
+with a non\-empty tarball, and
 .IR ISO/*\.iso ;
 on failure it shows a zenity error and aborts before any disk or partition is
 touched. It lists internal disks (excluding the live boot device and
@@ -111,7 +113,11 @@ the main install uses
 and aborts if removals are proposed),
 apps, files, shared folder, restricted learner (GECOS/display name
 .BR "Restricted Learner" ),
-permissions, quota, Timekpr\-nExT, first\-boot guides/reports, and
+permissions, quota, Timekpr\-nExT, TiMidity soundfont configuration
+.RB ( /etc/timidity/timidity.cfg
+pointed at
+.IR /usr/share/sounds/sf2/default\-GM\.sf2 ),
+first\-boot guides/reports, and
 verification. The restricted\-learner marker
 .I /etc/mint\-restricted\-user
 is written before
@@ -346,7 +352,7 @@ files and
 .I Packages\.gz
 (required).
 .TP
-.I apps/verdad/, apps/freecad/, apps/prusaslicer/, apps/calibre/
+.I apps/verdad/, apps/freecad/, apps/prusaslicer/, apps/calibre/, apps/openrocket/
 Required application payloads. Provisioning fails if any of these is missing.
 .TP
 .I apps/comaps/
@@ -423,10 +429,30 @@ Changes to these files can be applied to an existing stick with
 .BR sync\-to\-stick (1)
 without rebuilding the ISO.
 .SH MAN PAGES
-The manual pages are kept in
+The source manual pages live in
 .I man/
-in the repository only; they are not baked into the ISO or installed on the
-target. They describe the user\-facing scripts:
+in the repository, are copied to
+.I /preseed/man/
+in the ISO by
+.BR build\-iso (1),
+and provisioning installs the helper pages
+.BR mint\-driver\-check (1),
+.BR mint\-user\-limit (1),
+.BR mint\-first\-steps (1)
+and
+.BR mint\-autoinstall (7)
+under
+.I /usr/share/man
+on the target, along with the launcher pages
+.BR verdad (1),
+.BR freecad (1),
+.BR prusa\-slicer (1),
+.BR calibre (1),
+.BR openrocket (1)
+and
+.BR comaps (1).
+The build-host script pages are not installed on the target;
+they describe the user-facing scripts:
 .TP
 .BR edumintation (1)
 .I man/edumintation.1
@@ -463,7 +489,42 @@ to a USB stick.
 .BR mint\-driver\-check (1)
 .I man/mint\-driver\-check.1
 \-\- report and install NIC/GPU drivers on the installed system.
+.TP
+.BR mint\-user\-limit (1)
+.I man/mint\-user\-limit.1
+\-\- change the restricted learner's ext4 storage quota.
+.TP
+.BR mint\-first\-steps (1)
+.I man/mint\-first\-steps.1
+\-\- open the admin first\-boot checklist.
+.TP
+.BR verdad (1)
+.I man/verdad.1
+\-\- launch the Verdad Bible\-study AppImage and use shared SWORD modules.
+.TP
+.BR freecad (1)
+.I man/freecad.1
+\-\- launch the FreeCAD AppImage.
+.TP
+.BR prusa\-slicer (1)
+.I man/prusa-slicer.1
+\-\- launch the PrusaSlicer AppImage.
+.TP
+.BR calibre (1)
+.I man/calibre.1
+\-\- Calibre ebook manager and companion command\-line tools.
+.TP
+.BR openrocket (1)
+.I man/openrocket.1
+\-\- OpenRocket model rocket simulator with bundled JRE.
+.TP
+.BR comaps (1)
+.I man/comaps.1
+\-\- offline maps and navigation (optional).
 .PP
+The helper and application launcher pages above and this overview are
+installed on the target under
+.IR /usr/share/man .
 View any page from the repository root with
 .BR man\-db ,
 for example:
@@ -542,6 +603,8 @@ Retained deployed artifact on the installed system: \fIiso/\fR, \fIpayload/\fR,
 .BR write\-usb (1),
 .BR test\-vm (1),
 .BR mint\-driver\-check (1),
+.BR mint\-user\-limit (1),
+.BR mint\-first\-steps (1),
 .I README.md
 and
 .I docs/SETUP.md
